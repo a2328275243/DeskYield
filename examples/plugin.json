@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "id": "example-local-runner",
+  "name": "Local Runner",
+  "executables": ["local-runner.exe", "local-runner-cli"],
+  "alertMib": 2048
+}
