@@ -98,7 +98,9 @@ fn open(path: &Path, editing: bool) -> DyResult<File> {
     use windows_sys::Win32::Storage::FileSystem::*;
     let access = FILE_READ_ATTRIBUTES | if editing { DELETE } else { 0 };
     let sharing = if editing {
-        FILE_SHARE_READ
+        // A reader may explicitly allow delete sharing. For a user-approved
+        // move/purge also require that no other reader or writer owns the data.
+        0
     } else {
         FILE_SHARE_READ | FILE_SHARE_DELETE | FILE_SHARE_WRITE
     };
@@ -217,9 +219,133 @@ pub fn inspect(path: &Path) -> DyResult<Stamp> {
     inspect_handle(&open(path, false)?, path)
 }
 
-/// Open for reading without following a replacement link. Validate the actual
-/// handle against the observed file before reading the first byte.
-pub(super) fn checked_reader(path: &Path, expected: &Stamp) -> Option<File> {
+/// Find an already receipted object by its stable local file ID. No directory
+/// enumeration, filename heuristics or change-journal access. On unsupported
+/// filesystems an unavailable ID is simply not a match.
+#[cfg(windows)]
+pub(super) fn relocated(original: &Path, expected: &Stamp) -> Option<PathBuf> {
+    use std::os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle},
+    };
+    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::*};
+    let raw = original.to_str()?;
+    if !original.is_absolute()
+        || raw.starts_with('\\')
+        || raw.as_bytes().get(1) != Some(&b':')
+        || expected.created == 0
+    {
+        return None;
+    }
+    let mut parts = expected.identity.split('-');
+    let _volume = parts.next()?.parse::<u32>().ok()?;
+    let high = parts.next()?.parse::<u32>().ok()?;
+    let low = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let root = original.ancestors().last()?;
+    let hint = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root)
+        .ok()?;
+    let id = FILE_ID_DESCRIPTOR {
+        dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: FileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            FileId: ((u64::from(high) << 32) | u64::from(low)) as i64,
+        },
+    };
+    // SAFETY: the only access requested on the known file is attribute read.
+    let handle = unsafe {
+        OpenFileById(
+            hint.as_raw_handle().cast(),
+            &id,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return None;
+    }
+    let f = unsafe { File::from_raw_handle(handle.cast()) };
+    let mut name = vec![0u16; 8193];
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            name.as_mut_ptr(),
+            name.len() as u32,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    } as usize;
+    if n == 0 || n >= name.len() {
+        return None;
+    }
+    let text = String::from_utf16(&name[..n]).ok()?;
+    let path = PathBuf::from(text.strip_prefix(r"\\?\")?);
+    if path == original
+        || path.ancestors().last() != Some(root)
+        || path
+            .file_name()?
+            .to_string_lossy()
+            .starts_with(".deskyield-hold-")
+    {
+        return None;
+    }
+    safe_path(&path).ok()?;
+    let actual = inspect_handle(&f, &path).ok()?;
+    if actual != *expected || inspect(&path).ok()? != actual {
+        return None;
+    }
+    Some(path)
+}
+
+#[cfg(not(windows))]
+pub(super) fn relocated(_: &Path, _: &Stamp) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(all(windows, test))]
+mod move_cases {
+    use super::*;
+    #[test]
+    fn same_drive_rename_rechecks_identity_and_rejects_edits() {
+        let d = tempfile::tempdir().unwrap();
+        let first = d.path().join("first.bin");
+        let other = d.path().join("other directory");
+        fs::create_dir(&other).unwrap();
+        let next = other.join("中文 renamed.bin");
+        fs::write(&first, "data").unwrap();
+        let stamp = inspect(&first).unwrap();
+        fs::rename(&first, &next).unwrap();
+        fs::write(&first, "different data").unwrap();
+        assert_eq!(relocated(&first, &stamp), Some(next.clone()));
+        fs::write(&next, "another owner changed me").unwrap();
+        assert_eq!(relocated(&first, &stamp), None);
+    }
+    #[test]
+    fn active_reader_blocks_hold_even_with_delete_sharing() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("tool.txt");
+        fs::write(&path, "demo").unwrap();
+        let reader = File::open(&path).unwrap();
+        let stamp = inspect(&path).unwrap();
+        let dest = held_path(&path, 1, &stamp).unwrap();
+        assert!(change(&path, Some(&dest), &stamp).is_err());
+        assert!(path.exists() && !dest.exists());
+        drop(reader);
+        change(&path, Some(&dest), &stamp).unwrap();
+        assert!(dest.exists());
+    }
+}
+
+/// Open for reading without following a replacement link. Acquire metadata
+/// from the actual read handle before any content is read.
+fn read_handle(path: &Path) -> Option<(File, Stamp)> {
     safe_path(path).ok()?;
     #[cfg(windows)]
     let file = {
@@ -233,23 +359,41 @@ pub(super) fn checked_reader(path: &Path, expected: &Stamp) -> Option<File> {
     };
     #[cfg(unix)]
     let file = open(path, false).ok()?;
-    if inspect_handle(&file, path).ok()? != *expected {
+    let stamp = inspect_handle(&file, path).ok()?;
+    Some((file, stamp))
+}
+
+pub(super) fn checked_reader(path: &Path, expected: &Stamp) -> Option<File> {
+    let (file, stamp) = read_handle(path)?;
+    (stamp == *expected).then_some(file)
+}
+
+/// The receipt must already describe a successful creation. Verify the
+/// birth and byte budget on the handle, then recheck it after reading.
+/// The writer independently reopens and validates the path before commit.
+pub(super) fn receipt_text(path: &Path, when: u64, max: u64) -> Option<(Stamp, String)> {
+    let (file, stamp) = read_handle(path)?;
+    if stamp.created == 0 || stamp.created.abs_diff(when) > 30_000 || stamp.length > max {
         return None;
     }
-    Some(file)
+    let text = read_bounded(&file, path, &stamp, max)?;
+    Some((stamp, text))
 }
 
 /// A package manifest can describe membership only. Read it from the same
 /// revalidated handle with a byte ceiling, without opening any listed paths.
 pub(super) fn checked_text(path: &Path, expected: &Stamp, max: u64) -> Option<String> {
-    use std::io::Read;
     if expected.length > max {
         return None;
     }
     let file = checked_reader(path, expected)?;
+    read_bounded(&file, path, expected, max)
+}
+fn read_bounded(file: &File, path: &Path, expected: &Stamp, max: u64) -> Option<String> {
+    use std::io::Read;
     let mut contents = String::new();
-    (&file).take(max + 1).read_to_string(&mut contents).ok()?;
-    (contents.len() as u64 == expected.length && inspect_handle(&file, path).ok()? == *expected)
+    file.take(max + 1).read_to_string(&mut contents).ok()?;
+    (contents.len() as u64 == expected.length && inspect_handle(file, path).ok()? == *expected)
         .then_some(contents)
 }
 

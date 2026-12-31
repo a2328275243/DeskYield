@@ -17,8 +17,10 @@ import { basename, dirname, join, resolve } from 'node:path'
 const target = process.env.CARGO_TARGET_DIR || resolve('src-tauri/target')
 const exe = join(target, 'debug', 'examples', process.platform === 'win32' ? 'bridge.exe' : 'bridge')
 type Lab = { root: string; owned: string; human: string; pass: string; errors: string[] }
-const test = base.extend<{ lab: Lab }>({
-  lab: async ({ page }, use, testInfo) => {
+const test = base.extend<{ lab: Lab; externalCap: number | null; recoverable: boolean }>({
+  externalCap: [null, { option: true }],
+  recoverable: [false, { option: true }],
+  lab: async ({ page, externalCap, recoverable }, use, testInfo) => {
     const errors: string[] = []
     const temp = realpathSync(tmpdir())
     const root = mkdtempSync(join(temp, 'deskyield-e2e-'))
@@ -97,6 +99,7 @@ const test = base.extend<{ lab: Lab }>({
       async (_source, cmd: string, payload: { request: Record<string, unknown> }) => {
         if (closing || backend.stdin.writableEnded || backend.exitCode !== null)
           throw new Error('Fixture stopped')
+        if (cmd === 'check_version') return { version: '1.0.0-rc.7', newer: false, preview: true }
         if (cmd === 'preview_budget') {
           payload = {
             request: { type: 'fixturePreview', jobs: (payload as unknown as { jobs: number }).jobs },
@@ -114,6 +117,33 @@ const test = base.extend<{ lab: Lab }>({
         })
         const reply = JSON.parse(line)
         if (reply.error) throw new Error(reply.error)
+        if (externalCap !== null && Array.isArray(reply.ok?.rows)) {
+          reply.ok.rows = [
+            {
+              pid: 7001,
+              parent: null,
+              started: 10,
+              elapsed: 124,
+              agent: 'Sample',
+              name: 'sample.exe',
+              worker: false,
+              cpu: 1,
+              memoryMib: 191,
+              privateMib: 290,
+              ports: ['8080'],
+              alerts: [],
+              control: {
+                birth: '12',
+                residentCapMib: null,
+                limit: null,
+                systemResidentMib: externalCap,
+                softRecovery: recoverable ? 1 : undefined,
+              },
+            },
+          ]
+          reply.ok.plan.entries = []
+          reply.ok.platform.platform = 'windows'
+        }
         return reply.ok
       },
     )
@@ -185,6 +215,12 @@ test('live telemetry, filtering, rules, plugins and settings', async ({ page, la
   await expect(page.getByText('调度规则已保存')).toBeVisible()
   await snap(page, 'rules')
   await nav(page, '插件')
+  await page.getByText(/客户端兼容性/).click()
+  await page.getByRole('searchbox', { name: '搜索客户端' }).fill('qWeN')
+  await expect(page.locator('.coverage-list tbody tr')).toHaveCount(1)
+  await expect(page.locator('.coverage-list')).toContainText('入口实测')
+  await expect(page.locator('.coverage-list')).toContainText('可核对工作区')
+  await snap(page, 'client-coverage')
   await btn(page, '添加插件').click()
   await dialogButton(page, '安装插件').click()
   await expect(page.locator('.plugin-table')).toContainText('Local Runner')
@@ -194,6 +230,9 @@ test('live telemetry, filtering, rules, plugins and settings', async ({ page, la
     'false',
   )
   await nav(page, '设置')
+  await expect(page.locator('.updates')).not.toContainText('没有更新版本')
+  await btn(page, '检查更新').click()
+  await expect(page.locator('.updates')).toContainText('没有更新版本 · 1.0.0-rc.7')
   await page.getByLabel('Language / 语言').selectOption('en')
   await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible()
   await snap(page, 'english-settings')
@@ -204,6 +243,49 @@ test('live telemetry, filtering, rules, plugins and settings', async ({ page, la
   await snap(page, 'english-overview')
 })
 
+test.describe('an external memory cap remains visible and protected', () => {
+  test.use({ externalCap: 13.875 })
+  test('distinguishes working set, private commit and a system cap', async ({ page, lab }) => {
+    expect(lab).toBeDefined()
+    await expect(page.locator('.main-row .port-link').first()).toHaveText('8080')
+    await page.locator('.main-row .text-button').first().click()
+    const modal = page.getByRole('dialog')
+    await expect(modal.locator('.commit-breakdown')).toContainText('191')
+    await expect(modal.locator('.commit-breakdown')).toContainText('290')
+    await expect(modal.locator('.system-cap')).toContainText('13.88 MiB')
+    await expect(dialogButton(page, '恢复软上限')).toHaveCount(0)
+    await expect(modal.getByText('父进程', { exact: true })).toHaveCount(1)
+    await expect(modal.getByText('本进程端口', { exact: true })).toHaveCount(1)
+    await dialogButton(page, '驻留内存').click()
+    await expect(modal.locator('#ws')).toBeDisabled()
+    await expect(modal.locator('#ws')).toHaveValue('')
+    await expect(dialogButton(page, '应用内存限制')).toBeDisabled()
+    await expect(dialogButton(page, '解除内存限制')).toHaveCount(0)
+    await expect(modal).toContainText('已有上限低于 64 MiB')
+    await snap(page, 'foreign-quota')
+    await page.setViewportSize({ width: 780, height: 560 })
+    await dialogButton(page, '应用内存限制').scrollIntoViewIfNeeded()
+    await expect(dialogButton(page, '应用内存限制')).toBeInViewport()
+    await dialogButton(page, '关闭').click()
+    await expect(modal).toHaveCount(0)
+  })
+})
+
+test.describe('previously managed working set', () => {
+  test.use({ externalCap: 37.875, recoverable: true })
+  test('reviewing an externally modified cap requires a separate decision', async ({ page, lab }) => {
+    expect(lab).toBeDefined()
+    await page.locator('.main-row .text-button').first().click()
+    await dialogButton(page, '驻留内存').click()
+    await expect(page.getByRole('dialog')).toContainText('5 分钟')
+    await snap(page, 'quota-review')
+    await dialogButton(page, '恢复软上限').click()
+    await expect(page.getByRole('dialog')).toContainText('37.88 MiB')
+    await expect(page.getByRole('dialog')).toContainText('PID 7001')
+    await dialogButton(page, '取消').click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+  })
+})
 test('observe existing processes, review guard and prevent accidental stops', async ({ page, lab }) => {
   expect(lab).toBeDefined()
   await expect(page.getByText('新建任务', { exact: true })).toHaveCount(0)
@@ -236,6 +318,10 @@ test('observe existing processes, review guard and prevent accidental stops', as
   if (await first.count()) {
     await first.click()
     await expect(page.getByRole('dialog')).toContainText('PID')
+    if (process.platform === 'win32' && (await page.locator('.commit-breakdown').count())) {
+      await expect(page.locator('.commit-breakdown')).toContainText('私有提交')
+      await expect(page.locator('.commit-breakdown b')).toHaveCount(2)
+    }
     const memory = dialogButton(page, '驻留内存')
     if (await memory.count()) {
       await memory.click()
@@ -292,6 +378,74 @@ test('verified cross-workspace receipt, keep, isolate, restore and explicit purg
   await expect(page.locator('.audit-table tr.subrow')).toHaveCount(2)
 })
 
+test('receipt refresh stays pinned during review, then shows newer evidence', async ({ page, lab }) => {
+  expect(lab).toBeDefined()
+  await nav(page, '智能体产物')
+  const row = page.locator('.audit-table tbody tr').filter({ hasText: 'local-helper.zip' })
+  const box = row.getByRole('checkbox')
+  await box.check()
+  // Change one unrelated fixture receipt through the real in-memory store,
+  // simulating an event arriving between user selection and confirmation.
+  await page.evaluate(async () => {
+    const host = window as unknown as { deskIpc: (command: string, payload: unknown) => Promise<any> }
+    const state = await host.deskIpc('dispatch', { request: { type: 'artifacts' } })
+    const ids = state.items
+      .filter((p: { title: string }) => p.title.startsWith('npm · project-only'))
+      .map((p: { id: number }) => p.id)
+    if (ids.length !== 2) throw Error('missing package fixtures')
+    await host.deskIpc('dispatch', { request: { type: 'decide', ids, action: 'keep' } })
+  })
+  await expect(page.getByText('有新的产物记录')).toBeVisible()
+  await expect(box).toBeChecked()
+  await expect(page.locator('.audit-table')).toContainText('npm · project-only')
+  await box.uncheck()
+  await expect(page.locator('.audit-table')).not.toContainText('npm · project-only', { timeout: 8500 })
+  await expect(row).toBeVisible()
+  expect(readFileSync(lab.human, 'utf8')).toBe('human')
+})
+
+test('occupied restore target remains visible in recovery without overwriting', async ({
+  page,
+  lab,
+}) => {
+  await nav(page, '智能体产物')
+  const row = page.locator('.audit-table tbody tr').filter({ hasText: 'local-helper.zip' })
+  await row.getByRole('button', { name: '移入回收区' }).click()
+  await dialogButton(page, '移入回收区').click()
+  await expect(row).toHaveCount(0)
+  writeFileSync(lab.owned, 'a newer copy', { flag: 'wx' })
+  await btn(page, '异常与恢复').click()
+  const review = page.getByRole('dialog')
+  await expect(review).toContainText('原位置已被占用')
+  await expect(review).toContainText('local-helper.zip')
+  await expect(review).toContainText('.deskyield-hold-')
+  await expect(review.getByRole('button', { name: '永久删除' })).toHaveCount(0)
+  await dialogButton(page, '完成').click()
+  expect(readFileSync(lab.owned, 'utf8')).toBe('a newer copy')
+})
+
+test('project statement links to its verified receipts and does not count neighbors', async ({
+  page,
+  lab,
+}) => {
+  await nav(page, '智能体产物')
+  await btn(page, '项目账单').click()
+  const bills = page.locator('.bill-table')
+  await expect(bills).toContainText('Project-A')
+  await expect(bills).not.toContainText('personal.txt')
+  await page.locator('.bill-title').first().click()
+  await expect(page.locator('.bill-breakdown')).toContainText('工作区外 5')
+  await expect(page.locator('.bill-breakdown')).toContainText('文件 5')
+  await snap(page, 'projects')
+  await btn(page, '查看明细').click()
+  await expect(page.locator('.project-context')).toContainText('Project-A')
+  await expect(page.locator('.audit-table')).toContainText('local-helper.zip')
+  await expect(page.locator('.audit-table')).not.toContainText('personal.txt')
+  await btn(page, '查看全部项目').click()
+  await expect(page.locator('.project-context')).toHaveCount(0)
+  expect(readFileSync(lab.human, 'utf8')).toBe('human')
+})
+
 test('build settings are preview-only until native confirmation', async ({ page, lab }) => {
   await nav(page, '调度规则')
   await page.getByText('从源头减少构建并发').click()
@@ -306,13 +460,61 @@ test('build settings are preview-only until native confirmation', async ({ page,
   )
   await snap(page, 'client-budget')
 })
-test('real completed CPU benchmark', async ({ page, lab }) => {
+test('local frame CSV comparison blocks mixed captures and clears stale results', async ({
+  page,
+  lab,
+}) => {
   expect(lab).toBeDefined()
   await nav(page, '性能对比')
+  await page.locator('.frame-files summary').click()
+  const csv = (app: string, v: number) => ({
+    name: app + '.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from(
+      'Application,ProcessID,MsBetweenPresents\n' +
+        Array(150)
+          .fill(app + ',5,' + v)
+          .join('\n'),
+    ),
+  })
+  const off = page.getByLabel('关闭调度 · CSV', { exact: true }),
+    on = page.getByLabel('开启调度 · CSV', { exact: true })
+  await off.setInputFiles(csv('Road.exe', 20))
+  await on.setInputFiles(csv('Other.exe', 10))
+  await expect(page.locator('.frame-files')).toContainText('无法直接比较')
+  await expect(page.locator('.frame-comparison')).toHaveCount(0)
+  await on.setInputFiles(csv('Road.exe', 10))
+  await expect(page.locator('.frame-comparison')).toContainText('100.0 FPS')
+  await expect(page.locator('.frame-comparison')).toContainText('+100.0%')
+  await page.locator('.frame-files').scrollIntoViewIfNeeded()
+  await snap(page, 'csv')
+  await page.setViewportSize({ width: 800, height: 590 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  await btn(page, '清除 开启调度 · CSV').click()
+  await expect(page.locator('.frame-comparison')).toHaveCount(0)
+  await on.setInputFiles(csv('Road.exe', 10))
+  await expect(page.locator('.frame-comparison')).toBeVisible()
+  await nav(page, '总览')
+  await nav(page, '性能对比')
+  await expect(page.locator('.frame-files')).not.toContainText('Road.exe')
+})
+test('real completed CPU benchmark with opt-in foreground rendering', async ({ page, lab }) => {
+  expect(lab).toBeDefined()
+  await nav(page, '性能对比')
+  const render = page.getByLabel('同时测试前台渲染')
+  await expect(render).not.toBeChecked()
+  await render.check()
   await btn(page, '开始测试').click()
   await expect(page.getByText(/第一轮/)).toBeVisible()
+  await expect(page.locator('.render-trial canvas')).toBeVisible()
+  await snap(page, 'scene')
   await expect(page.locator('.bench-table')).toBeVisible({ timeout: 35000 })
   await expect(page.locator('.bench-table')).toContainText('M/s')
+  await expect(page.locator('.frame-comparison')).toContainText('1% low')
+  expect(
+    parseFloat(await page.locator('.frame-comparison tbody tr:first-child td:nth-child(2)').innerText()),
+  ).toBeGreaterThan(0)
+  await expect(page.locator('.render-trial canvas')).toHaveCount(0)
   await snap(page, 'benchmark')
 })
 

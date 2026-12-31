@@ -710,13 +710,14 @@ dependencies = [
 
 [[package]]
 name = "deskyield"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.7"
 dependencies = [
  "libc",
  "netstat2",
  "rusqlite",
  "rustix",
  "ruzstd",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

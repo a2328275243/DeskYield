@@ -92,6 +92,15 @@ impl Drop for Trace {
 }
 
 impl Trace {
+    pub fn stop_producing(&mut self) {
+        if let Some(session) = self.session.take() {
+            // Let the sender continue draining while Windows flushes ETW.
+            // Its channel closes only after the consumer releases Context.
+            let _ = thread::Builder::new()
+                .name("dy-end-trace".into())
+                .spawn(move || drop(session));
+        }
+    }
     #[cfg(debug_assertions)]
     fn take_diagnostics(&self) -> Vec<String> {
         std::mem::take(&mut *self.diagnostics.lock().unwrap())
@@ -202,29 +211,43 @@ struct Actor {
 pub(crate) fn is_agent(path: &Path) -> Option<&'static str> {
     let p = path.to_str()?.replace('/', "\\").to_lowercase();
     let name = p.rsplit('\\').next()?;
+    if !path.is_absolute() || p.split('\\').any(|s| matches!(s, "." | "..")) {
+        return None;
+    }
+    let win_package = |name: &str| {
+        p.rsplit_once("\\node_modules\\")
+            .and_then(|(_, relative)| relative.strip_prefix(name))
+            .is_some_and(|suffix| {
+                suffix.starts_with('\\')
+                    || suffix.starts_with("-win32-x64\\")
+                    || suffix.starts_with("-win32-arm64\\")
+            })
+    };
     // Keep this stricter than display recognition. No plugins, general IDEs,
     // browsers, shell names, session labels or temporal associations qualify.
     match name {
         "codex.exe"
             if (p.contains("\\windowsapps\\openai.codex_")
                 && p.ends_with("\\app\\resources\\codex.exe"))
-                || p.contains("\\node_modules\\@openai\\codex")
-                || p.contains("\\.codex\\bin\\") =>
+                || win_package("@openai\\codex")
+                || p.ends_with("\\.codex\\bin\\codex.exe") =>
         {
             Some("Codex")
         }
         "claude.exe"
-            if p.contains("\\.local\\bin\\")
+            if p.ends_with("\\.local\\bin\\claude.exe")
                 || p.contains("\\.local\\share\\claude\\")
-                || p.contains("\\node_modules\\@anthropic-ai\\claude-code")
-                || p.contains("\\anthropic.claude")
+                || win_package("@anthropic-ai\\claude-code")
+                || p.contains("\\anthropic.claude-code-")
                 || p.contains("\\claude-code\\") =>
         {
             Some("Claude Code")
         }
         "opencode.exe"
             if p.contains("\\.opencode\\bin\\")
-                || p.contains("\\node_modules\\opencode-")
+                || p.contains("\\node_modules\\opencode-windows-x64\\")
+                || p.contains("\\node_modules\\opencode-windows-arm64\\")
+                || win_package("opencode-ai")
                 || p.contains("\\opencode\\bin\\") =>
         {
             Some("OpenCode")
@@ -261,6 +284,13 @@ pub(crate) fn is_agent(path: &Path) -> Option<&'static str> {
         {
             Some("Qoder CLI")
         }
+        "traex.exe"
+            if p.contains("\\traecli\\bin\\")
+                || p.contains("\\traecli\\releases\\")
+                || p.contains("\\traecli\\current\\") =>
+        {
+            Some("TRAE CLI")
+        }
         "traecli.exe"
             if p.contains("\\.trae\\")
                 || p.contains("\\traecli\\")
@@ -281,26 +311,8 @@ fn child_of(owner: &Actor, name: &str, born: u64, pid: u32) -> Option<Actor> {
         || owner.lineage.len() >= 20
         || name.len() > 180
         || name.is_empty()
-        || matches!(
-            lower.as_str(),
-            "explorer.exe"
-                | "code.exe"
-                | "windowsterminal.exe"
-                | "cursor.exe"
-                | "chatgpt.exe"
-                | "deskyield.exe"
-                | "deskyield-capture.exe"
-                | "auditcheck.exe"
-                | "bridge.exe"
-                | "chrome.exe"
-                | "firefox.exe"
-                | "msedge.exe"
-                | "msedgewebview2.exe"
-                | "notepad.exe"
-                | "winword.exe"
-                | "excel.exe"
-                | "powerpnt.exe"
-        )
+        || crate::providers::interactive_boundary(lower.strip_suffix(".exe").unwrap_or(&lower))
+        || owner.lineage.iter().any(|(ancestor, _)| *ancestor == pid)
     {
         return None;
     }
@@ -315,8 +327,8 @@ fn child_of(owner: &Actor, name: &str, born: u64, pid: u32) -> Option<Actor> {
     })
 }
 
-/// Script interpreters can only establish origin with an exact packaged program
-/// entry from our built-in list. Query only same-account runtime candidates.
+/// Script interpreters can only establish origin with a packaged entry in
+/// an installed module. Query only same-account runtime candidates.
 fn script_root(pid: u32, born: u64, exe: &str) -> Option<&'static str> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     if !crate::providers::runtime(exe) || !crate::platform::same_account(pid) {
@@ -335,21 +347,7 @@ fn script_root(pid: u32, born: u64, exe: &str) -> Option<&'static str> {
     if win::process(pid)?.1 != born {
         return None;
     }
-    let args = p.cmd();
-    let entry = args
-        .iter()
-        .skip(1)
-        .take(12)
-        .find_map(|v| v.to_str().filter(|s| !s.starts_with('-')))?;
-    if !Path::new(entry).is_absolute()
-        || !entry
-            .replace('\\', "/")
-            .to_lowercase()
-            .contains("/node_modules/")
-    {
-        return None;
-    }
-    crate::providers::script_identity(exe, args)
+    crate::providers::installed_script(exe, p.cmd())
 }
 
 fn identify(pid: u32, name: &str, expected: Option<u64>) -> Option<(&'static str, u64)> {
@@ -652,6 +650,32 @@ impl Context {
             } else if let Some(up) = self.actors.get(&ppid)
                 && let Some(actor) = child_of(up, name, born, pid)
             {
+                // Execution is a usage hint only. The receiver cannot create
+                // a new receipt from it and drops it without a verified match.
+                if let Some(path) = self.local_path(&image)
+                    && !path.to_lowercase().contains("\\windows\\")
+                    && path.len() <= 8192
+                    && !path.chars().any(char::is_control)
+                {
+                    let usage = Proof {
+                        origin: Origin::KernelExecution,
+                        at: (stamp - WIN_EPOCH) / 10_000,
+                        agent: actor.agent.to_owned(),
+                        pid: Some(pid),
+                        root_pid: Some(actor.root),
+                        chain: actor.chain.clone(),
+                        path,
+                        project: None,
+                        registry_event: None,
+                        verified_file: None,
+                        lineage: actor.lineage.clone(),
+                        values: vec![],
+                        context: Default::default(),
+                    };
+                    if self.out.try_send(Box::new(usage)).is_err() {
+                        self.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 self.actors.insert(pid, actor);
             }
             return;
@@ -991,6 +1015,19 @@ mod tests {
     #[test]
     fn origin_is_not_a_process_name_guess() {
         assert!(is_agent(Path::new(r"C:\test\codex.exe")).is_none());
+        for path in [
+            r"C:\node_modules\@openai\codex-backup\codex.exe",
+            r"C:\node_modules\@anthropic-ai\claude-code-demo\claude.exe",
+            r"C:\Users\example\.codex\bin\copies\codex.exe",
+        ] {
+            assert!(is_agent(Path::new(path)).is_none());
+        }
+        assert_eq!(
+            is_agent(Path::new(
+                r"C:\node_modules\@anthropic-ai\claude-code-win32-x64\claude.exe"
+            )),
+            Some("Claude Code")
+        );
         assert_eq!(
             is_agent(Path::new(
                 r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1\app\resources\codex.exe"
@@ -1005,6 +1042,17 @@ mod tests {
             lineage: vec![(9, 123)],
         };
         assert!(child_of(&agent, "windowsterminal.exe", 1200, 23).is_none());
+        for name in [
+            "TRAE CN.exe",
+            "Notepad++.exe",
+            "IDEA64.exe",
+            "powershell_ise.exe",
+            "Brave.exe",
+            "Qoder.exe",
+        ] {
+            assert!(child_of(&agent, name, 1200, 23).is_none());
+        }
+        assert!(child_of(&agent, "python.exe", 1200, 9).is_none());
         assert!(child_of(&agent, "python.exe", 100, 23).is_none());
         assert!(child_of(&agent, "python.exe", 223, 23).is_some());
     }

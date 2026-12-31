@@ -20,6 +20,7 @@ pub mod win;
 #[serde(rename_all = "camelCase")]
 pub enum Origin {
     KernelFile,
+    KernelExecution,
     KernelKey,
     KernelValue,
     CodexPatch,
@@ -88,6 +89,10 @@ pub enum Wire {
         dropped: u64,
         registry_stats: [u64; 4],
         usage: Option<Overhead>,
+    },
+    Stopped {
+        dropped: u64,
+        registry_stats: [u64; 4],
     },
     #[cfg(debug_assertions)]
     Diagnostic {

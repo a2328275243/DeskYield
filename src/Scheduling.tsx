@@ -38,8 +38,14 @@ function measures(p: Proc, d: Directive, t: T) {
   const out: string[] = []
   if (p.control?.limit) out.push('CPU ' + p.control.limit + '%')
   if (d.residentMib) out.push(t('驻留 ', 'RAM ') + size(d.residentMib))
+  if (!d.residentMib && p.control?.systemResidentMib && p.control.systemResidentMib > 0) {
+    out.push(t('外部驻留上限 ', 'External RAM cap ') + p.control.systemResidentMib.toFixed(2) + ' MiB')
+  }
   if (d.priority) out.push(t('低 CPU 优先级', 'Lower CPU priority'))
   if (d.memoryPriority) out.push(t('后台内存优先级', 'Lower memory priority'))
+  if (d.cooldownSecs > 0) out.push(explainReason(d.reason, t) + ' · ' + d.cooldownSecs + 's')
+  if (d.waitedSecs > 0 && !d.preferred && d.state === 'yield')
+    out.push(t('已让行 ', 'Yielded ') + d.waitedSecs + 's')
   return out.length ? out.join(' · ') : explainReason(d.reason, t)
 }
 function restore(t: T, confirm: Confirm) {
@@ -91,6 +97,26 @@ export function Scheduling({ data, t, confirm }: PageProps & { confirm: Confirm 
       )
     })
   const budget = settings[data.effective]
+  const roles: Record<string, string> = {
+    agent: t('对话主机', 'Agent'),
+    mcp: 'MCP',
+    terminal: t('终端', 'Terminal'),
+    indexer: t('索引', 'Indexer'),
+    inference: t('本地推理', 'Inference'),
+    test: t('测试', 'Tests'),
+    tool: t('计算工具', 'Tool'),
+    compiler: t('构建', 'Build'),
+    service: t('服务', 'Service'),
+    other: t('辅助进程', 'Helper'),
+  }
+  const trend =
+    f.stability === 'steady'
+      ? t('稳定', 'Steady')
+      : f.stability === 'noisy'
+        ? t('波动较大', 'Variable')
+        : f.stability === 'short'
+          ? t('样本较少', 'Short window')
+          : t('采样中', 'Collecting')
   const levels = {
     normal: t('内存充足', 'Healthy headroom'),
     approaching: t('接近预留线', 'Approaching reserve'),
@@ -155,6 +181,12 @@ export function Scheduling({ data, t, confirm }: PageProps & { confirm: Confirm 
               {f.secondsToReserve != null
                 ? ' · ' + t('预计触及预留线 ', 'Reserve in ') + f.secondsToReserve + ' s'
                 : ''}
+              {f.commitSecondsToReserve != null
+                ? ' · ' +
+                  t('预计触及提交预留线 ', 'Commit reserve in ') +
+                  f.commitSecondsToReserve +
+                  ' s'
+                : ''}
             </small>
           )}
         </div>
@@ -168,6 +200,28 @@ export function Scheduling({ data, t, confirm }: PageProps & { confirm: Confirm 
             {t('解除全部限制', 'Release all')}
           </button>
         )}
+      </div>
+      <div className="plan-counters" aria-label={t('调度依据', 'Scheduling inputs')}>
+        <span>
+          {t('工作进程组', 'Worker groups')} <b>{plan.groups}</b>
+        </span>
+        <span>
+          {t('可用优先席位', 'Priority slots')}{' '}
+          <b>
+            {plan.effectiveSlots} / {budget.slots}
+          </b>
+        </span>
+        <span>
+          {t('动态预留', 'RAM reserve')} <b>{size(plan.reserveMib)}</b>
+        </span>
+        {r.commitFreeMib != null && (
+          <span>
+            {t('提交预留', 'Commit reserve')} <b>{size(plan.commitReserveMib)}</b>
+          </span>
+        )}
+        <span>
+          {t('趋势', 'Trend')} <b>{trend}</b>
+        </span>
       </div>
       <div className="section-head">
         <h2>
@@ -219,7 +273,13 @@ export function Scheduling({ data, t, confirm }: PageProps & { confirm: Confirm 
                       <small>{p.pid}</small>
                     </button>
                   </td>
-                  <td title={agent}>{agent}</td>
+                  <td title={agent}>
+                    {agent}
+                    <small>
+                      {roles[d.role] || roles.other}
+                      {d.preferred && settings.guardian ? ' · ' + t('优先', 'Preferred') : ''}
+                    </small>
+                  </td>
                   <td>{size(p.memoryMib)}</td>
                   <td>
                     <Status tone={tone(d)}>{stateName(d.state, t)}</Status>
@@ -285,14 +345,14 @@ export function Scheduling({ data, t, confirm }: PageProps & { confirm: Confirm 
             {budget.cpu}% · {t('内存预算 ', 'Memory trigger ')}
             {size(budget.memoryMib)}。
             {t(
-              '超出优先位的工作进程降低优先级，仍然可以运行。',
-              'Excess workers use a lower priority but continue running.',
+              '有多个智能体竞争时先按进程树分配，约每 30 秒轮换。组内按策略排序。内存紧张时减少优先位，其他进程仍可运行。',
+              'Slots are shared by process tree, rotating every 30 seconds under contention. Pressure can reduce slots. Other workers remain runnable.',
             )}
           </li>
           <li>
             {t(
-              '内存压力上升时，降低后台工作进程的页面优先级，对工作集较大的进程逐级限制驻留页。缺页激增或持续 8 秒没有可见进度时，尝试恢复并冷却 45 秒，不自动结束进程。',
-              'Under pressure, lower worker memory priority and bound larger working sets. High faults or eight seconds without observed activity release controls and start a 45-second cooldown. No automatic termination.',
+              '根据模式、总内存和预留设置计算保护线。缺页激增、持续进度骤降并伴随缺页，或 8 秒无可见进展时尝试撤销限制，冷却 45 秒至 5 分钟。绝不自动结束进程。',
+              'The reserve follows mode, installed RAM and your settings. Faults, a sustained slowdown with paging, or eight seconds without activity trigger relief for 45 seconds to five minutes. No automatic termination.',
             )}
           </li>
           <li>

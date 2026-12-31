@@ -22,6 +22,8 @@ export function stateName(state: Directive['state'], t: T) {
 export function explainReason(reason: string, t: T) {
   const dict: Record<string, string> = {
     forecast: t('预计即将触及预留线', 'Low headroom predicted'),
+    commitForecast: t('预计系统提交余量即将偏低', 'Low commit headroom predicted'),
+    slowing: t('进度骤降并伴随缺页，已放宽', 'Progress dropped with paging, relaxed'),
     physical: t('可用内存偏低', 'Low physical memory'),
     commit: t('系统提交余量偏低', 'Low commit headroom'),
     budget: t('工作集合计超过预算', 'Agent memory threshold'),
@@ -38,6 +40,12 @@ export function explainReason(reason: string, t: T) {
     user: t('用户设置', 'Manual setting'),
     unverified: t('未核实进程身份', 'Unverified identity'),
     permissions: t('系统拒绝调整', 'Permission unavailable'),
+    softRestored: t('已恢复软上限', 'Soft limit restored'),
+    externalOverride: t('已让出控制，保留外部设置', 'External settings preserved'),
+    existingCap: t('已有其他驻留限制', 'Existing residency limit'),
+    recoveryUnavailable: t('恢复助手失联，正在解除限制', 'Recovery helper lost, releasing limits'),
+    limitReadback: t('系统未确认限额', 'Limit could not be verified'),
+    externalStale: t('原进程已结束', 'Original process exited'),
     noProgress: t('进度不可见，已放宽', 'No progress observed, relaxed'),
     faults: t('缺页激增，已放宽', 'High page faults, relaxed'),
     lostCounters: t('计数器不可用，已放宽', 'Counters unavailable, relaxed'),
@@ -100,6 +108,10 @@ export function describe(raw: string | null | undefined, t: T) {
     detached: t('原父进程已退出，建议检查', 'Parent exited, review this process'),
     badResidentCap: t('驻留上限需至少 64 MiB', 'Resident cap must be at least 64 MiB'),
     existingCap: t('已有工作集限制与本次设置冲突', 'Conflicting working-set limits'),
+    quotaChanged: t(
+      '进程限额已变化或恢复确认已过期。请重新核对当前值。',
+      'The quota changed or the review expired. Check the current setting.',
+    ),
     limitReadback: t('Windows 没有确认该限制，未计作成功', 'Windows did not verify this change'),
     externalOverride: t(
       '其他程序调整了限额，已放弃覆盖',
@@ -118,11 +130,61 @@ export function describe(raw: string | null | undefined, t: T) {
     duplicatePlugin: t('插件 ID 或进程名已经存在', 'A plugin already uses this ID or executable'),
     invalidSettings: t('请检查数值范围和规则数量', 'Check preferences and rule counts'),
     busy: t('性能测试正在运行', 'Benchmark running'),
+    importBusy: t(
+      '已有一份会话正在导入，请稍后再试。',
+      'Another session is being imported. Try again when it finishes.',
+    ),
     launch: t('无法启动内置测试', 'Failed to start the built-in benchmark'),
     timeout: t('测试超时，已结束', 'Benchmark timed out'),
     probeFailure: t('测试进程未返回有效数据', 'Benchmark returned no valid data'),
     lowMemory: t('可用内存低于系统预留量加 256 MiB', 'Less than 256 MiB free above the reserve'),
     storage: t('本地记录读写失败', 'Local storage error'),
+    frameFormat: t(
+      '帧时间格式不匹配，请使用一列以毫秒计的帧间隔。',
+      'Choose a CSV with a frame interval column in milliseconds.',
+    ),
+    frameSize: t(
+      '请使用小于 16 MiB、最多 20 万行的 CSV。',
+      'Choose a CSV up to 16 MiB and 200,000 rows.',
+    ),
+    frameMultiple: t(
+      '检测到多个进程或交换链，先按同一游戏、进程和交换链筛选。',
+      'Filter to one application, process and swap chain before import.',
+    ),
+    insufficientFrames: t(
+      '文件中至少需要 100 个有效帧间隔。',
+      'Provide at least 100 valid frame intervals.',
+    ),
+    frameInterrupted: t(
+      '画面测量中断或样本不足，请保持测试窗口可见并重试。',
+      'Frame capture was interrupted or too short. Keep the window visible and try again.',
+    ),
+    frameRead: t('无法读取帧记录，请检查文件。', 'Unable to read this frame capture.'),
+    updateUnavailable: t(
+      '未能查询版本。可直接查看 GitHub 发布页。',
+      'Update check unavailable. Open GitHub releases instead.',
+    ),
+    captureIncomplete: t(
+      '采集连接中断，末尾部分事件可能未到达。',
+      'Capture ended before the final event was confirmed.',
+    ),
+    pendingStorage: t(
+      '部分创建记录暂时无法写入，仍保留在内存中，稍后重试。',
+      'Some records remain in memory until storage becomes writable.',
+    ),
+    recoveryUnavailable: t(
+      '无法确认恢复助手，已停止施加新限制。',
+      'The recovery helper is unavailable. No new limits applied.',
+    ),
+    guardOffPending: t(
+      '守护已关闭，但存储暂时不可写。将自动重试保存。',
+      'Guard is off. Saving will retry when local storage becomes writable.',
+    ),
+    guardRecovery: t(
+      '上次守护可能意外中断，已恢复为仅监控。',
+      'Guard was interrupted. Monitoring resumed without applying limits.',
+    ),
+    closing: t('正在保存记录并退出。', 'Saving records and exiting.'),
     invalidStorage: t('本地记录格式异常', 'Invalid local settings'),
     jsonOnly: t('请保存为 .json 文件', 'Choose a .json file name'),
     internal: t('本地服务异常，请重新启动应用', 'Local engine unavailable. Restart DeskYield.'),

@@ -21,6 +21,8 @@ def measure(pid, duration, interval, db_folder, helper=None):
     app = psutil.Process(pid)
     if app.name().lower() not in ("deskyield.exe", "deskyield"):
         raise ValueError("Select the PID of DeskYield.exe")
+    if helper == pid:
+        raise ValueError("Collector and desktop PIDs must differ")
     if helper is not None:
         collector = psutil.Process(helper)
         if not os.path.samefile(app.exe(), collector.exe()):
@@ -44,7 +46,8 @@ def measure(pid, duration, interval, db_folder, helper=None):
         processes = [app]
         if helper is not None:
             processes.append(collector)
-        # Traverse WebView2 only. A job can spawn Chrome/Node as part of its own workload.
+        # Include the private recovery worker, but exclude benchmark loads
+        # and unrelated clients. A collector is an explicit separate PID.
         pending = app.children()
         while pending:
             p = pending.pop()
@@ -52,6 +55,10 @@ def measure(pid, duration, interval, db_folder, helper=None):
                 if p.name().lower() == "msedgewebview2.exe":
                     processes.append(p)
                     pending.extend(p.children())
+                elif (p.pid != helper and p.name().lower() == app.name().lower()
+                      and p.ppid() == app.pid and os.path.samefile(app.exe(), p.exe())
+                      and p.cmdline()[1:] == ["--dy-restore"]):
+                    processes.append(p)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
         for p in processes:

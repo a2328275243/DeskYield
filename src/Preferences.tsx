@@ -1,4 +1,6 @@
 import { useRef, useState } from 'react'
+import { version } from '../package.json'
+import { Coverage, Updates } from './Coverage'
 import {
   Download,
   LogOut,
@@ -88,22 +90,7 @@ export function Plugins({ data, t, change }: PageProps) {
           )}
         </p>
       </div>
-      <details className="panel client-scope">
-        <summary>
-          {t('内置识别范围', 'Built-in detection')} · {data.clients.length}
-        </summary>
-        <p className="help">
-          {t(
-            '这里列出支持识别的客户端，不代表已安装。通过第三方客户端使用的模型仍以客户端名显示。仅识别到进程不表示能还原其会话或安装记录。',
-            'Supported client identities, not an installed-app list. Models appear under the client that runs them. Process detection alone cannot establish session or installation provenance.',
-          )}
-        </p>
-        <div className="client-list">
-          {data.clients.map((name) => (
-            <span key={name}>{name}</span>
-          ))}
-        </div>
-      </details>
+      <Coverage t={t} data={data} />
       <div className="section-head">
         <h2>
           {t('已安装', 'Installed')} ({plugins.length})
@@ -321,6 +308,31 @@ export function Preferences({
             />
           </div>
         )}
+        {tray && data.platform.platform === 'windows' && (
+          <div className="pref">
+            <span>
+              {t('最小化监控页时释放界面', 'Release the view when minimizing a monitor')}
+              <small>
+                {t(
+                  '最小化总览、进程树或进程调度后释放界面。悬停托盘图标可看占用，单击重开总览。编辑页、弹窗和搜索内容会保留。',
+                  'Minimize Overview, Process tree or Scheduling to release the view. Hover over the tray icon for usage and click to reopen. Editors, dialogs and searches stay open.',
+                )}
+              </small>
+            </span>
+            <Toggle
+              label={t('最小化时自动收进托盘', 'Auto-hide monitors in the tray')}
+              checked={data.compactTray}
+              onChange={(enabled) =>
+                void change(
+                  { type: 'compactTray', enabled },
+                  enabled
+                    ? t('已开启最小化省内存', 'Compact minimize enabled')
+                    : t('已恢复普通最小化', 'Normal minimize restored'),
+                )
+              }
+            />
+          </div>
+        )}
         {tray && (
           <div className="pref">
             <span>
@@ -379,8 +391,8 @@ export function Preferences({
           )}
           <small>
             {t(
-              '关闭到托盘会释放界面。Windows 最小化时保留编辑内容，并请求浏览器降低内存占用。未开启守护且无驻留限制时，托盘约每 10 秒采样。历史数据约每分钟写入一次。',
-              'Closing to tray releases the UI. Minimizing on Windows keeps edits and requests lower WebView memory use. Tray monitoring samples about every 10 seconds without guard or resident limits. History is flushed about once a minute.',
+              '收进托盘后只保留后台控制器。普通最小化会保留界面并请求降低内存占用。未开启守护且无生效限制时，托盘约每 10 秒采样，历史数据约每分钟写入一次。',
+              'Tray mode releases the view and keeps monitoring. A normal minimize keeps the view and requests lower memory use. Tray sampling runs about every 10 seconds without guard or active limits. History is saved about once a minute.',
             )}
           </small>
         </div>
@@ -491,9 +503,10 @@ export function Preferences({
         </div>
         {error && <Message error>{error}</Message>}
       </div>
+      <Updates t={t} win={data.platform.platform === 'windows'} />
       <div className="pref">
         <small>
-          DeskYield 1.0.0-rc.2 · {data.platform.os} {data.platform.arch} · {data.platform.cores}
+          DeskYield {version} · {data.platform.os} {data.platform.arch} · {data.platform.cores}
           {t(' 个逻辑核', ' logical cores')}
         </small>
         <button className="button" type="button" onClick={() => void quit()}>

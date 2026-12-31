@@ -42,8 +42,26 @@ fn raw(h: &impl AsRawHandle) -> HANDLE {
 fn pipe_name(key: &str) -> String {
     format!(r"\\.\pipe\DeskYield-Audit-{key}")
 }
+fn stop_event_name(key: &str) -> Vec<u16> {
+    wide(&format!(r"Local\DeskYield-Stop-{key}"))
+}
+fn own(h: HANDLE) -> io::Result<OwnedHandle> {
+    if h.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(h.cast()) })
+}
 
 pub(crate) fn process(pid: u32) -> Option<(PathBuf, u64)> {
+    query_process(pid, |_| ()).map(|(path, born, _)| (path, born))
+}
+
+/// The monitor can read quota counters on the existing identity handle.
+/// The event collector requests identity only.
+pub(crate) fn query_process<T>(
+    pid: u32,
+    read: impl FnOnce(HANDLE) -> T,
+) -> Option<(PathBuf, u64, T)> {
     // SAFETY: limited query and file time buffers only. No process memory is read.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -68,11 +86,12 @@ pub(crate) fn process(pid: u32) -> Option<(PathBuf, u64)> {
         Some((
             PathBuf::from(String::from_utf16(&path[..n as usize]).ok()?),
             born,
+            read(raw(&h)),
         ))
     }
 }
 
-pub(super) fn session(pid: u32) -> Option<u32> {
+pub(crate) fn session(pid: u32) -> Option<u32> {
     let mut id = 0;
     // SAFETY: valid output pointer and a local PID.
     (unsafe { ProcessIdToSessionId(pid, &mut id) } != 0).then_some(id)
@@ -108,8 +127,11 @@ pub(super) fn collect(key: &str) -> io::Result<()> {
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    // One bit of stop notification. No control message, path or executable
+    // can be sent through the one-way metadata connection.
+    let stop = own(unsafe { OpenEventW(0x0010_0000, 0, stop_event_name(key).as_ptr()) })?;
     let (send, recv) = mpsc::sync_channel::<Box<Proof>>(8192);
-    let trace = match trace::Trace::start(send, client) {
+    let mut trace = match trace::Trace::start(send, client) {
         Ok(trace) => trace,
         Err(err) => {
             let _ = write_wire(
@@ -132,7 +154,12 @@ pub(super) fn collect(key: &str) -> io::Result<()> {
     )?;
     let mut heartbeat = Instant::now();
     let mut meter = crate::overhead::Meter::default();
+    let mut stopping = false;
     loop {
+        if !stopping && unsafe { WaitForSingleObject(raw(&stop), 0) } == 0 {
+            stopping = true;
+            trace.stop_producing();
+        }
         match recv.recv_timeout(Duration::from_millis(300)) {
             Ok(item) => write_wire(&mut pipe, &Wire::Proof { item })?,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -155,7 +182,17 @@ pub(super) fn collect(key: &str) -> io::Result<()> {
             heartbeat = Instant::now();
         }
     }
-    Ok(())
+    if !stopping {
+        return Err(io::Error::other("Trace consumer ended unexpectedly"));
+    }
+    write_wire(
+        &mut pipe,
+        &Wire::Stopped {
+            dropped: trace.dropped(),
+            registry_stats: trace.registry_stats(),
+        },
+    )?;
+    pipe.flush()
 }
 
 struct Connection {
@@ -212,6 +249,32 @@ impl Capture {
         self.info.usage = None;
         self.info.error = None;
     }
+    pub(super) fn request_stop(&mut self) {
+        if let Some(c) = self.connection.as_ref() {
+            c.stop.store(true, Ordering::Release);
+            self.info.status = "stopping".into();
+        }
+    }
+    pub(super) fn connected(&self) -> bool {
+        self.connection.is_some()
+    }
+    #[cfg(test)]
+    pub(super) fn queued(messages: Vec<Wire>) -> Self {
+        let (tx, rx) = mpsc::sync_channel(messages.len());
+        for item in messages {
+            tx.send(item).unwrap();
+        }
+        Self {
+            connection: Some(Connection {
+                recv: rx,
+                stop: Arc::new(AtomicBool::new(false)),
+            }),
+            info: LiveInfo {
+                status: "on".into(),
+                ..Default::default()
+            },
+        }
+    }
     pub fn drain(&mut self) -> Vec<Proof> {
         let mut result = Vec::new();
         let Some(c) = &self.connection else {
@@ -223,7 +286,9 @@ impl Capture {
                 Ok(Wire::Ready { files, registry }) => {
                     self.info.files = files;
                     self.info.registry = registry;
-                    self.info.status = "on".into();
+                    if !c.stop.load(Ordering::Acquire) {
+                        self.info.status = "on".into();
+                    }
                 }
                 Ok(Wire::Heartbeat {
                     dropped,
@@ -235,6 +300,19 @@ impl Capture {
                     self.info.usage = usage;
                 }
                 Ok(Wire::Proof { item }) => result.push(*item),
+                Ok(Wire::Stopped {
+                    dropped,
+                    registry_stats,
+                }) => {
+                    self.info.dropped = dropped;
+                    self.info.registry_stats = registry_stats;
+                    self.info.status = "off".into();
+                    self.info.files = false;
+                    self.info.registry = false;
+                    self.info.usage = None;
+                    self.connection = None;
+                    return result;
+                }
                 #[cfg(debug_assertions)]
                 Ok(Wire::Diagnostic { message }) => {
                     eprintln!("DeskYield test-key diagnostic {message}")
@@ -256,6 +334,10 @@ impl Capture {
             self.info.status = "error".into();
             self.info.files = false;
             self.info.registry = false;
+            self.info.usage = None;
+            self.info
+                .error
+                .get_or_insert_with(|| "captureIncomplete".into());
         }
         result
     }
@@ -285,6 +367,7 @@ fn elevated_worker(key: &str) -> io::Result<OwnedHandle> {
 
 fn connect(out: &SyncSender<Wire>, stop: &AtomicBool, elevate: bool) -> io::Result<()> {
     let key = format!("{}-{}", std::process::id(), now_ms());
+    let signal = own(unsafe { CreateEventW(null(), 1, 0, stop_event_name(&key).as_ptr()) })?;
     let name = wide(&pipe_name(&key));
     // SAFETY: first-instance, local-only, incoming metadata. Verify the actual peer below.
     let mut pipe = unsafe {
@@ -342,7 +425,17 @@ fn connect(out: &SyncSender<Wire>, stop: &AtomicBool, elevate: bool) -> io::Resu
     }
     let mut pending = Vec::new();
     let mut buffer = [0u8; 32768];
-    while !stop.load(Ordering::Acquire) {
+    let mut stopping = None;
+    loop {
+        if stop.load(Ordering::Acquire) && stopping.is_none() {
+            if unsafe { SetEvent(raw(&signal)) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            stopping = Some(Instant::now());
+        }
+        if stopping.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let mut available = 0u32;
         // SAFETY: no reads from an unverified client. Query byte count only.
         if unsafe {
@@ -370,7 +463,8 @@ fn connect(out: &SyncSender<Wire>, stop: &AtomicBool, elevate: bool) -> io::Resu
         let mut consumed = 0;
         while let Some(pos) = pending[consumed..].iter().position(|&c| c == b'\n') {
             let msg: Wire = serde_json::from_slice(&pending[consumed..consumed + pos])?;
-            if out.send(msg).is_err() {
+            let complete = matches!(msg, Wire::Stopped { .. });
+            if out.send(msg).is_err() || complete {
                 return Ok(());
             }
             consumed += pos + 1;

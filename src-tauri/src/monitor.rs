@@ -37,6 +37,7 @@ struct Source {
     elapsed: u64,
     cpu: f32,
     memory_mib: f64,
+    private_mib: Option<f64>,
     alert: Option<u64>,
     worker: bool,
     agent_cli: bool,
@@ -367,6 +368,10 @@ impl Monitor {
         let mut renderers = Vec::new();
         refresh(&mut self.system, settings, &self.last_seen, &mut renderers);
         #[cfg(windows)]
+        if let Some(id) = crate::platform::recovery_pid() {
+            renderers.push(id);
+        }
+        #[cfg(windows)]
         self.meter.update(&renderers, !include_ports);
         #[cfg(windows)]
         let cpu = {
@@ -416,7 +421,8 @@ impl Monitor {
             #[cfg(windows)]
             let agent_cli = recognized.is_some()
                 && (p.exe().and_then(crate::evidence::trace::is_agent).is_some()
-                    || (runtime(&exe) && crate::providers::can_schedule_children(&exe, p.cmd())));
+                    || (runtime(&exe)
+                        && crate::providers::installed_script(&exe, p.cmd()).is_some()));
             #[cfg(not(windows))]
             let agent_cli =
                 recognized.is_some() && crate::providers::can_schedule_children(&exe, p.cmd());
@@ -438,6 +444,14 @@ impl Monitor {
                     elapsed: p.run_time(),
                     cpu: (p.cpu_usage() / self.platform.cores as f32).clamp(0., 100.),
                     memory_mib: p.memory() as f64 / MIB as f64,
+                    // The pinned Windows sysinfo backend refreshes PrivateUsage
+                    // with WorkingSetSize. Other targets report different VM
+                    // concepts, so never label those as Windows private commit.
+                    private_mib: if cfg!(windows) && p.virtual_memory() > 0 {
+                        Some(p.virtual_memory() as f64 / MIB as f64)
+                    } else {
+                        None
+                    },
                     worker: recognized.is_none() && plugin.is_none() && compute_leaf(&exe, p.cmd()),
                     agent_cli,
                     alert: plugin.and_then(|p| p.alert_mib),
@@ -503,10 +517,7 @@ fn eligible_worker(p: &Source, parents: &HashMap<u32, u32>, data: &HashMap<u32, 
             return true;
         }
         if parent.agent.is_some()
-            || matches!(
-                normalized_exe(&parent.name).as_str(),
-                "windowsterminal" | "explorer" | "conhost" | "code" | "powershell_ise"
-            )
+            || crate::providers::interactive_boundary(&normalized_exe(&parent.name))
         {
             return false;
         }
@@ -604,6 +615,7 @@ fn attribute(
             elapsed: p.elapsed,
             cpu: p.cpu,
             memory_mib: p.memory_mib,
+            private_mib: p.private_mib,
             ports: vec![],
             alerts,
             control: None,
@@ -625,6 +637,7 @@ mod tests {
             elapsed: 0,
             cpu: 82.,
             memory_mib: 120.,
+            private_mib: None,
             alert: None,
             worker: false,
             agent_cli: false,
@@ -692,6 +705,29 @@ mod tests {
         assert!(worker(&data));
         data.get_mut(&2).unwrap().name = "WindowsTerminal.exe".to_string();
         assert!(!worker(&data));
+    }
+    #[test]
+    fn private_commit_is_independent_and_never_inferred_from_residency() {
+        let mut root = proc(8, 1, true);
+        root.private_mib = Some(247.5);
+        let rows = attribute(
+            &HashMap::from([(8, root), (9, proc(9, 8, false))]),
+            &HashMap::new(),
+            &Settings::default(),
+            5,
+            123,
+        )
+        .0;
+        let parent = rows.iter().find(|p| p.pid == 8).unwrap();
+        assert_eq!(parent.memory_mib, 120.);
+        assert_eq!(parent.private_mib, Some(247.5));
+        let child = rows.iter().find(|p| p.pid == 9).unwrap();
+        assert!(
+            serde_json::to_value(child)
+                .unwrap()
+                .get("privateMib")
+                .is_none()
+        );
     }
     #[test]
     fn exact_entrypoint() {

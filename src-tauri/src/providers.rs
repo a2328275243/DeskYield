@@ -65,6 +65,7 @@ const ENTRIES: &[(&str, &[&str])] = &[
         ],
     ),
     ("iFlow CLI", &["@iflow-ai/iflow-cli/bundle/entry.js"]),
+    ("Kimi Code", &["@moonshot-ai/kimi-code/dist/main.mjs"]),
     ("Codex", &["@openai/codex/bin/codex.js"]),
     (
         "Claude Code",
@@ -152,6 +153,94 @@ pub fn script_identity(exe: &str, args: &[OsString]) -> Option<&'static str> {
     None
 }
 
+/// For automatic controls and event provenance, expect the actual package
+/// in an absolute installation path. A copy in an example or backup folder
+/// may still be visible in the process tree, but cannot authorize changes.
+#[cfg(any(windows, test))]
+pub fn installed_script(exe: &str, args: &[OsString]) -> Option<&'static str> {
+    let path = entry(exe, args)?;
+    let bytes = path.as_bytes();
+    if !(bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1..3) == Some(b":/"))
+        || path[2..].contains(':')
+        || path.contains("/./")
+    {
+        return None;
+    }
+    if exe.starts_with("python") {
+        return script_identity(exe, args);
+    }
+    let (_, relative) = path.rsplit_once("/node_modules/")?;
+    ENTRIES
+        .iter()
+        .find_map(|(client, entries)| entries.contains(&relative).then_some(*client))
+}
+
+/// A user may take over a GUI, terminal host or editor opened from an agent.
+/// Neither provenance nor automatic scheduling follows those descendants.
+pub fn interactive_boundary(exe: &str) -> bool {
+    matches!(
+        exe,
+        "explorer"
+            | "conhost"
+            | "powershell_ise"
+            | "windowsterminal"
+            | "openconsole"
+            | "wezterm-gui"
+            | "alacritty"
+            | "mintty"
+            | "hyper"
+            | "tabby"
+            | "code"
+            | "code - insiders"
+            | "vscodium"
+            | "devenv"
+            | "idea64"
+            | "pycharm64"
+            | "webstorm64"
+            | "rider64"
+            | "clion64"
+            | "goland64"
+            | "studio64"
+            | "sublime_text"
+            | "notepad++"
+            | "notepad"
+            | "zed"
+            | "obsidian"
+            | "chrome"
+            | "msedge"
+            | "msedgewebview2"
+            | "firefox"
+            | "brave"
+            | "opera"
+            | "vivaldi"
+            | "winword"
+            | "excel"
+            | "powerpnt"
+            | "wps"
+            | "et"
+            | "wpp"
+            | "cursor"
+            | "windsurf"
+            | "trae"
+            | "trae cn"
+            | "trae solo"
+            | "trae solo cn"
+            | "qoder"
+            | "qoder cn"
+            | "qoderwork"
+            | "lingma"
+            | "workbuddy"
+            | "codebuddy cn"
+            | "chatgpt"
+            | "kiro"
+            | "antigravity"
+            | "deskyield"
+            | "deskyield-capture"
+            | "auditcheck"
+            | "bridge"
+    )
+}
+
 pub fn builtin(exe: &str, args: &[OsString], is_codex_host: bool) -> Option<&'static str> {
     match exe {
         "codex"
@@ -178,7 +267,7 @@ pub fn builtin(exe: &str, args: &[OsString], is_codex_host: bool) -> Option<&'st
         "qwen" | "qwen-code" => Some("Qwen Code"),
         "kimi" | "kimi-cli" | "kimi code" | "kimi-code" => Some("Kimi Code"),
         "trae" | "trae cn" | "trae solo" | "trae solo cn" => Some("TRAE"),
-        "traecli" | "trae-cli" => Some("TRAE CLI"),
+        "traecli" | "trae-cli" | "traex" => Some("TRAE CLI"),
         "codebuddy"
         | "codebuddy cn"
         | "codebuddy-code"
@@ -240,6 +329,7 @@ pub fn can_schedule_children(exe: &str, args: &[OsString]) -> bool {
             | "aider"
             | "traecli"
             | "trae-cli"
+            | "traex"
             | "copilot-cli"
             | "kiro-cli"
             | "comate-cli"
@@ -313,6 +403,28 @@ pub fn compute_leaf(exe: &str, args: &[OsString]) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn installed_scripts_must_be_direct_package_entries() {
+        let classify = |script: &str| installed_script("node", &["node".into(), script.into()]);
+        assert_eq!(
+            classify(r"C:\tools\node_modules\@qwen-code\qwen-code\cli-entry.js"),
+            Some("Qwen Code")
+        );
+        assert_eq!(
+            classify(
+                "D:/tools/node_modules/@a/cli/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy"
+            ),
+            Some("CodeBuddy")
+        );
+        for path in [
+            "./node_modules/@qwen-code/qwen-code/cli-entry.js",
+            "C:/tools/node_modules/samples/@qwen-code/qwen-code/cli-entry.js",
+            "C:/tools/@qwen-code/qwen-code/cli-entry.js",
+            "C:/tools/node_modules/@qwen-code/qwen-code/cli-entry.js:other",
+        ] {
+            assert_eq!(classify(path), None)
+        }
+    }
+    #[test]
     fn localized_clients_and_npm_wrappers() {
         let examples = [
             ("@deepseek-ai/dsh/lib/bin.js", "DeepSeek Harness"),
@@ -321,6 +433,7 @@ mod tests {
             ("@tencent-ai/codebuddy-code/bin/codebuddy", "CodeBuddy"),
             ("@qoder-ai/qodercli/bundle/qodercli.js", "Qoder CLI"),
             ("@iflow-ai/iflow-cli/bundle/entry.js", "iFlow CLI"),
+            ("@moonshot-ai/kimi-code/dist/main.mjs", "Kimi Code"),
             ("@google/gemini-cli/bundle/gemini.js", "Gemini CLI"),
             ("@openai/codex/bin/codex.js", "Codex"),
         ];
@@ -361,6 +474,7 @@ mod tests {
             "lingma",
             "deepseek harness",
             "traecli",
+            "traex",
         ] {
             assert!(builtin(app, &[], false).is_some());
             assert!(!compute_leaf(app, &[]))

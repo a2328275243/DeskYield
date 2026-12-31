@@ -670,6 +670,11 @@ footer .foot-mode {
   font-size: 0.94rem;
   gap: 0.38rem;
 }
+@media (max-width: 1090px) {
+  footer .compact-hint {
+    display: none;
+  }
+}
 .panel {
   border: 1px solid var(--edge);
   border-radius: var(--radius);

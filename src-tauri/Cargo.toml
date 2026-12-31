@@ -1,6 +1,6 @@
 [package]
 name = "deskyield"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.7"
 edition = "2024"
 rust-version = "1.100"
 description = "A local, foreground-aware resource scheduler for coding agents"
@@ -17,6 +17,7 @@ custom-protocol = ["desktop", "tauri/custom-protocol"]
 tauri-build = { version = "2.8", optional = true , features = [] }
 
 [dependencies]
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
@@ -36,6 +37,7 @@ windows-core = {version="0.62",optional=true}
 netstat2 = "0.11"
 windows-sys = { version = "0.61", features = [
   "Wdk_System_Registry",
+  "Win32_Networking_WinHttp",
   "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading",
   "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Input_KeyboardAndMouse", "Win32_System_SystemInformation",

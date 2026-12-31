@@ -30,7 +30,7 @@ function RowStatus({ node, state, t }: { node: TreeNode; state?: Directive; t: T
   if (node.row.control) return <Status tone="ok">{t('运行中', 'Running')}</Status>
   return <Status tone="neutral">{t('只读', 'Read only')}</Status>
 }
-type Action = 'limit' | 'resident' | 'releaseResident' | 'release' | 'stop'
+type Action = 'limit' | 'resident' | 'releaseResident' | 'restoreSoft' | 'release' | 'stop'
 type Approval = (a: ConfirmAction) => void
 function ask(n: TreeNode, action: Action, value: number, t: T, confirm: Approval) {
   const p = n.row
@@ -70,6 +70,17 @@ function ask(n: TreeNode, action: Action, value: number, t: T, confirm: Approval
         'Restore the original working set. Automatic guard may adjust it later if enabled.',
       ),
     ],
+    restoreSoft: [
+      t('恢复软上限', 'Restore soft limit'),
+      t(
+        '这个进程原本使用软上限。DeskYield 设过硬上限，数值随后被外部改写。保留当前 ' +
+          (p.control.systemResidentMib ?? 0).toFixed(2) +
+          ' MiB 目标值，允许 Windows 根据需要让进程使用更多物理内存。若你在其他工具中主动设置了硬上限，请取消。',
+        'This process originally used a soft limit. The hard cap set by DeskYield was later changed externally. Keep the current ' +
+          (p.control.systemResidentMib ?? 0).toFixed(2) +
+          ' MiB target and allow Windows to exceed it. Cancel if the hard cap was intentional.',
+      ),
+    ],
   }[action]
   const request: Request = {
     type: 'external',
@@ -80,7 +91,9 @@ function ask(n: TreeNode, action: Action, value: number, t: T, confirm: Approval
         ? { action, cpu: value }
         : action === 'resident'
           ? { action, mib: value }
-          : { action },
+          : action === 'restoreSoft'
+            ? { action, change: value }
+            : { action },
   }
   confirm({ title, button: title, body: p.name + ' · PID ' + p.pid + ' · ' + desc, request })
 }
@@ -240,7 +253,7 @@ export function Processes({
                       onClick={() => setCurrent(n.key)}
                     >
                       {n.ports.length
-                        ? n.ports[0].split(' ')[1] +
+                        ? n.ports[0].replace(/^(?:TCP|UDP)\s+/i, '') +
                           (n.ports.length > 1 ? ' +' + (n.ports.length - 1) : '')
                         : '—'}
                     </button>
@@ -347,6 +360,10 @@ export function ProcessSheet({
     )
   const p = n.row,
     c = p.control
+  const externalCap =
+    c && !c.residentCapMib && c.systemResidentMib && c.systemResidentMib > 0 ? c.systemResidentMib : null
+  const maxResident = Math.min(4194304, Math.floor(externalCap ?? 4194304))
+  const capConflict = externalCap != null && mib > maxResident
   const state = data.plan.entries.find((v) => v.pid === p.pid)
   const perform = (act: Action, value = 0) =>
     ask(n, act, value, t, (a) => {
@@ -364,13 +381,42 @@ export function ProcessSheet({
       <dl className="detail-list">
         <dt>{t('本进程', 'Process')}</dt>
         <dd>
-          {pct(p.cpu)} CPU · {size(p.memoryMib)} · {elapsed(p.elapsed)}
+          {pct(p.cpu)} CPU · {p.privateMib === undefined && size(p.memoryMib) + ' · '}
+          {elapsed(p.elapsed)}
         </dd>
+        {p.privateMib !== undefined && (
+          <>
+            <dt>{t('本进程内存', 'Process memory')}</dt>
+            <dd className="commit-breakdown">
+              {t('工作集', 'Working set')} <b>{size(p.memoryMib)}</b> · {t('私有提交', 'Private commit')}{' '}
+              <b>{size(p.privateMib)}</b>
+            </dd>
+          </>
+        )}
         <dt>{t('子树合计', 'Subtree')}</dt>
         <dd>
           {pct(n.cpu)} CPU · {size(n.memory)} · {n.count}
           {t(' 个进程', ' processes')}
         </dd>
+        {externalCap != null && (
+          <>
+            <dt>{t('Windows 驻留上限', 'Windows working-set cap')}</dt>
+            <dd className="system-cap">
+              <span>
+                {externalCap.toFixed(2)} MiB · {t('DeskYield 未接管', 'Outside DeskYield control')}
+              </span>
+              {c?.softRecovery !== undefined && (
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => perform('restoreSoft', c.softRecovery)}
+                >
+                  {t('恢复软上限', 'Restore soft limit')}
+                </button>
+              )}
+            </dd>
+          </>
+        )}
         <dt>{t('父进程', 'Parent PID')}</dt>
         <dd>{p.parent ?? '—'}</dd>
         <dt>{t('本进程端口', 'Local ports')}</dt>
@@ -430,19 +476,47 @@ export function ProcessSheet({
                   id="ws"
                   type="number"
                   min={64}
-                  max={4194304}
-                  value={mib || ''}
+                  max={Math.max(64, maxResident)}
+                  disabled={maxResident < 64}
+                  placeholder={maxResident < 64 ? '—' : undefined}
+                  value={maxResident < 64 ? '' : mib || ''}
                   onChange={(e) => setMib(+e.target.value)}
                 />
               </div>
+              {externalCap !== null && c.softRecovery !== undefined && (
+                <p className="box-note help" role="status">
+                  {t(
+                    '上限被外部改写。发现后 5 分钟内，可核对原模式并决定是否恢复软上限。',
+                    'An external quota change was detected. Review the previous mode within 5 minutes to decide whether to restore it.',
+                  )}
+                </p>
+              )}
+              {externalCap !== null && c.softRecovery === undefined && (
+                <p className="box-note help" role="status">
+                  {maxResident < 64
+                    ? t(
+                        '已有上限低于 64 MiB。请在设置该上限的程序中放宽限制。DeskYield 会保留当前设置。',
+                        'The existing cap is below 64 MiB. Relax it in the application that set it. DeskYield will preserve the current setting.',
+                      )
+                    : t(
+                        'Windows 已有硬上限。手动上限不能超过 ' +
+                          maxResident +
+                          ' MiB，解除后恢复原设置。',
+                        'Windows already enforces a hard cap. Set at most ' +
+                          maxResident +
+                          ' MiB. Release restores the prior setting.',
+                      )}
+                </p>
+              )}
               <p className="help">
-                {t('当前工作集', 'Current working set')} {size(p.memoryMib)} · {t('当前上限', 'Cap')}{' '}
+                {t('当前工作集', 'Current working set')} {size(p.memoryMib)} ·{' '}
+                {t('DeskYield 上限', 'DeskYield cap')}{' '}
                 {c.residentCapMib ? size(c.residentCapMib) : t('未设置', 'None')}
               </p>
               <p className="help">
                 {t(
-                  '驻留上限不会释放已申请的虚拟内存。自动守护优先调节计算子进程，不建议压缩对话主进程。',
-                  'A resident cap does not release committed memory. Prefer automatic worker protection over limiting the conversation host.',
+                  '驻留上限只约束工作集，不会释放已申请的虚拟内存。私有提交与工作集不能相加。建议优先调节计算子进程，保留对话主进程。',
+                  'A resident cap only affects the working set. Private commit can remain high. Never add these two figures together. Prefer adjusting compute workers over the conversation host.',
                 )}
               </p>
             </>
@@ -463,7 +537,10 @@ export function ProcessSheet({
             )}
             <button
               className="button primary"
-              disabled={active === 'memory' && (!Number.isInteger(mib) || mib < 64 || mib > 4194304)}
+              disabled={
+                active === 'memory' &&
+                (!Number.isInteger(mib) || mib < 64 || mib > 4194304 || maxResident < 64 || capConflict)
+              }
               onClick={() => (active === 'cpu' ? perform('limit', cpu) : perform('resident', mib))}
             >
               {active === 'cpu' ? t('应用限速', 'Apply CPU cap') : t('应用内存限制', 'Apply memory cap')}

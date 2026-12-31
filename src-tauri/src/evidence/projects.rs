@@ -61,16 +61,30 @@ fn workspace(path: &Path) -> Option<PathBuf> {
     None
 }
 
+// Windows working-directory queries usually include a trailing separator.
+// Keep drive roots intact and never canonicalize against a changing filesystem.
+#[cfg(windows)]
+fn directory_label(dir: &str) -> String {
+    Path::new(dir)
+        .components()
+        .collect::<PathBuf>()
+        .display()
+        .to_string()
+}
+
 #[derive(Default)]
 struct Context {
     dir: Option<String>,
     ids: BTreeSet<String>,
+    workspace_keys: BTreeSet<String>,
 }
 
 #[derive(Default)]
 pub struct Projects {
     identities: HashMap<(u32, u64), Context>,
+    checked: HashMap<(u32, u64), Instant>,
     sessions: HashMap<(String, String), Option<Attribution>>,
+    misses: HashMap<(String, String), Instant>,
     roots: HashMap<String, (Instant, Option<String>)>,
 }
 
@@ -93,20 +107,42 @@ impl Projects {
     }
     fn observe(&mut self, id: (u32, u64), agent: &str) {
         if self.identities.len() > 8192 {
-            self.identities.clear()
+            self.identities.clear();
+            self.checked.clear();
         }
-        self.identities
-            .entry(id)
-            .or_insert_with(|| context(id, agent).unwrap_or_default());
+        if self.identities.contains_key(&id)
+            && self
+                .checked
+                .get(&id)
+                .is_none_or(|t| t.elapsed() < Duration::from_secs(4))
+        {
+            return;
+        }
+        // Long-lived command hosts may change directory. Recheck only on
+        // a real event and never clear a known session conflict on refresh.
+        let cached = self.identities.entry(id).or_default();
+        if let Some(current) = context(id, agent) {
+            cached.dir = current.dir;
+            if cached.ids.len() < 2 {
+                cached.ids.extend(current.ids);
+            }
+            if cached.workspace_keys.len() < 2 {
+                cached.workspace_keys.extend(current.workspace_keys);
+            }
+        }
+        self.checked.insert(id, Instant::now());
     }
     #[cfg(windows)]
     pub fn remember(&mut self, identities: Vec<((u32, u64), &'static str)>) {
         for (id, agent) in identities {
-            self.observe(id, agent);
+            if !self.identities.contains_key(&id) {
+                self.observe(id, agent);
+            }
         }
     }
     pub fn bind(&mut self, p: &mut Proof) -> Basis {
         let mut ids = BTreeSet::new();
+        let mut workspace_keys = BTreeSet::new();
         let mut execution = None;
         // Do not use the shared app server's default workspace or environment.
         for &id in p.lineage.iter().rev() {
@@ -119,6 +155,7 @@ impl Projects {
                     execution = ctx.dir.clone()
                 }
                 ids.extend(ctx.ids.iter().cloned());
+                workspace_keys.extend(ctx.workspace_keys.iter().cloned());
             }
         }
         let mut ctx = Attribution::default();
@@ -127,14 +164,36 @@ impl Projects {
         {
             let key = (p.agent.clone(), id.clone());
             if self.sessions.len() > 1024 {
-                self.sessions.clear()
+                self.sessions.clear();
+                self.misses.clear();
+            }
+            if self
+                .misses
+                .get(&key)
+                .is_some_and(|at| at.elapsed() >= Duration::from_secs(10))
+            {
+                self.sessions.remove(&key);
+                self.misses.remove(&key);
             }
             let meta = self
                 .sessions
-                .entry(key)
+                .entry(key.clone())
                 .or_insert_with(|| sessions::resolve(&p.agent, &id))
                 .clone();
+            if meta.is_none() {
+                self.misses.entry(key).or_insert_with(Instant::now);
+            }
             ctx = meta.unwrap_or_default();
+            if workspace_keys.len() > 1
+                || workspace_keys
+                    .first()
+                    .is_some_and(|k| ctx.session_verified && ctx.workspace_key.as_ref() != Some(k))
+            {
+                ctx = Attribution {
+                    conflict: true,
+                    ..Default::default()
+                };
+            }
             ctx.session_id = Some(id);
         } else if ids.len() > 1 {
             ctx.conflict = true
@@ -181,7 +240,7 @@ fn context((pid, birth): (u32, u64), agent: &str) -> Option<Context> {
         .cwd()
         .and_then(Path::to_str)
         .filter(|s| !s.starts_with("\\\\") && Path::new(s).is_absolute())
-        .map(str::to_owned);
+        .map(directory_label);
     let ids = process
         .environ()
         .iter()
@@ -190,7 +249,28 @@ fn context((pid, birth): (u32, u64), agent: &str) -> Option<Context> {
             (sessions::marker(agent, k) && sessions::valid_id(v)).then(|| v.to_owned())
         })
         .collect();
-    Some(Context { dir, ids })
+    let mut workspace_keys = BTreeSet::new();
+    if agent == "Kimi Code" {
+        for item in process.environ() {
+            if let Some(key) = item
+                .to_str()
+                .and_then(|v| v.strip_prefix("KIMI_CODE_WORKSPACE_ID="))
+                && !key.is_empty()
+                && key.len() <= 256
+                && !key.chars().any(char::is_control)
+            {
+                workspace_keys.insert(key.to_owned());
+                if workspace_keys.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    Some(Context {
+        dir,
+        ids,
+        workspace_keys,
+    })
 }
 #[cfg(not(windows))]
 fn context(_: (u32, u64), _: &str) -> Option<Context> {
@@ -291,10 +371,15 @@ mod tests {
         assert!(c.ids.contains(&id));
         let a = sessions::resolve("Codex", &id).unwrap();
         assert!(a.session_verified && a.workspace.is_some());
-        println!(
-            "verified session {:?}, workspace {:?}, command cwd {:?}",
-            a.session_id, a.workspace, c.dir
-        );
+        assert!(a.session_id.as_deref() == Some(id.as_str()));
+        assert!(c.dir.is_some());
+    }
+    #[test]
+    #[cfg(windows)]
+    fn normalize_tool_location_without_resolving_or_losing_the_root() {
+        assert_eq!(directory_label(r"C:\work\package\"), r"C:\work\package");
+        assert_eq!(directory_label("C:/work/项目/"), r"C:\work\项目");
+        assert_eq!(directory_label("D:\\"), "D:\\");
     }
     #[test]
     fn workspace_does_not_follow_destination() {
@@ -318,6 +403,7 @@ mod tests {
             Context {
                 dir: Some(b.to_string_lossy().into_owned()),
                 ids: BTreeSet::from([id.into()]),
+                ..Default::default()
             },
         );
         let mut p = Proof {
@@ -351,6 +437,22 @@ mod tests {
         state.identities.get_mut(&(8, 11)).unwrap().ids.clear();
         assert_eq!(state.bind(&mut p), Basis::Unknown);
         assert!(p.project.is_none());
+        // An exact session ID cannot override a conflicting Kimi workspace.
+        let mut matched = Attribution::verified(id, a, vec![a.into()]);
+        matched.workspace_key = Some("wd_local".into());
+        p.agent = "Kimi Code".to_owned();
+        state
+            .sessions
+            .insert((p.agent.clone(), id.into()), Some(matched));
+        let current = state.identities.get_mut(&(8, 11)).unwrap();
+        current.ids.insert(id.into());
+        current.workspace_keys.insert("wd_local".into());
+        assert_eq!(state.bind(&mut p), Basis::Session);
+        assert_eq!(p.project.as_deref(), Some(a));
+        state.identities.get_mut(&(8, 11)).unwrap().workspace_keys =
+            BTreeSet::from(["wd_other".into()]);
+        assert_eq!(state.bind(&mut p), Basis::Unknown);
+        assert!(p.context.conflict && p.project.is_none() && !p.context.session_verified);
     }
     #[test]
     fn package_inside_install_tree_belongs_to_outer_project() {

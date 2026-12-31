@@ -2,6 +2,7 @@
 //! actions additionally require user, identity and scope validation.
 mod external;
 use crate::model::{Activity, MIB};
+pub(crate) use external::recovery::{maybe_worker as recovery_worker, pid as recovery_pid};
 pub use external::{ExternalManager, mark_controllable, same_account};
 use std::{
     io,

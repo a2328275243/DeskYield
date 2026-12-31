@@ -12,3 +12,4 @@ pub mod platform;
 pub mod policy;
 pub mod providers;
 pub mod storage;
+pub mod updates;

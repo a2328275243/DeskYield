@@ -17,7 +17,8 @@ import {
   Monitor,
   ShieldCheck,
 } from 'lucide-react'
-import { native, useEngine } from './native'
+import { compactView, native, useEngine } from './native'
+import { canReleaseView } from './telemetryData'
 import { describe, modeName } from './domain'
 import type { ConfirmAction, Page, T } from './types'
 import { Confirmation, Message, ModeMenu } from './ui'
@@ -48,6 +49,33 @@ export default function App() {
   const lang = data?.settings.language ?? 'zh'
   const t: T = useCallback((cn, en) => (lang === 'zh' ? cn : en), [lang])
   const scroll = useRef<HTMLElement>(null)
+  useEffect(() => {
+    if (
+      !data?.background ||
+      !data.compactTray ||
+      data.benchmark.active ||
+      urgent ||
+      confirm ||
+      drawer ||
+      error
+    )
+      return
+    const timer = window.setTimeout(() => {
+      if (
+        !canReleaseView(
+          page,
+          !!document.querySelector('dialog[open]'),
+          Array.from(document.querySelectorAll<HTMLInputElement>('input[type="search"]')).some(
+            (el) => !!el.value,
+          ),
+        )
+      )
+        return
+      // The desktop checks the current window state again on the UI thread.
+      void compactView().catch(() => {})
+    }, 950)
+    return () => window.clearTimeout(timer)
+  }, [data?.background, data?.compactTray, data?.benchmark.active, page, urgent, confirm, drawer, error])
   useEffect(() => {
     document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
   }, [lang])
@@ -242,6 +270,21 @@ export default function App() {
               {t('采集中', 'Capturing')}
             </button>
           )}
+          {data.compactTray &&
+            canReleaseView(page, false, false) &&
+            data.plan.pressure !== 'critical' &&
+            data.audit.live.status !== 'on' && (
+              <button
+                className="foot-mode compact-hint"
+                onClick={() => goto('settings')}
+                title={t(
+                  '最小化后轻点托盘图标可重开。点击前往设置。',
+                  'Click the tray icon to reopen. Change this in Settings.',
+                )}
+              >
+                {t('最小化到托盘 · 设置', 'Tray settings')}
+              </button>
+            )}
           <button className="stop" onClick={() => setUrgent(true)}>
             <Square />
             {t('紧急停止', 'Emergency stop')}

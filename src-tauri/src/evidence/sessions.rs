@@ -1,6 +1,7 @@
 //! Only conversation identifiers belong here. Never persist environment blocks,
 //! transcript text, prompts or terminal arguments. An ID is a join key, not proof
 //! of creation. The kernel/receipt gate must already have accepted the event.
+mod kimi;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -12,6 +13,9 @@ use std::{
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Attribution {
+    // Short-lived consistency witness. Never serialize a client-internal key.
+    #[serde(skip)]
+    pub(crate) workspace_key: Option<String>,
     pub session_id: Option<String>,
     pub session_verified: bool,
     pub workspace: Option<String>,
@@ -124,41 +128,6 @@ fn read_codex(base: &Path, id: &str) -> Option<Attribution> {
     found
 }
 
-fn read_claude(base: &Path, id: &str) -> Option<Attribution> {
-    let folders = base.join("projects").read_dir().ok()?;
-    let mut matched = None;
-    for folder in folders.flatten().take(4096) {
-        if !folder.file_type().ok()?.is_dir() {
-            continue;
-        }
-        let path = folder.path().join(format!("{id}.jsonl"));
-        if !path
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && !m.is_symlink())
-        {
-            continue;
-        }
-        super::guard::safe_path(&path).ok()?;
-        let reader = BufReader::new(File::open(path).ok()?.take(1024 * 1024));
-        for line in reader.lines().take(32).map_while(Result::ok) {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if v["sessionId"].as_str() != Some(id) {
-                continue;
-            }
-            if let Some(dir) = v["cwd"].as_str().filter(|v| plausible_path(v)) {
-                if matched.is_some() {
-                    return None;
-                }
-                matched = Some(Attribution::verified(id, dir, vec![dir.into()]));
-                break;
-            }
-        }
-    }
-    matched
-}
-
 fn read_opencode(id: &str) -> Option<Attribution> {
     use rusqlite::{Connection, OpenFlags};
     if !id.starts_with("ses_") {
@@ -243,9 +212,21 @@ fn read_dsh(base: &Path, id: &str) -> Option<Attribution> {
 }
 
 fn read_session_record(base: &Path, id: &str, subdir: Option<&str>) -> Option<Attribution> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Locator {
+        session_id: Option<String>,
+        cwd: Option<String>,
+    }
     let mut found = None;
-    for folder in base.join("projects").read_dir().ok()?.take(4096).flatten() {
-        if !folder.file_type().is_ok_and(|t| t.is_dir()) {
+    let folders = base.join("projects").read_dir().ok()?;
+    for (n, entry) in folders.enumerate() {
+        // Crossing the directory budget means ambiguity was not ruled out.
+        if n >= 4096 {
+            return None;
+        }
+        let folder = entry.ok()?;
+        if !folder.file_type().ok()?.is_dir() {
             continue;
         }
         let dir = match subdir {
@@ -253,39 +234,48 @@ fn read_session_record(base: &Path, id: &str, subdir: Option<&str>) -> Option<At
             None => folder.path(),
         };
         let path = dir.join(format!("{id}.jsonl"));
-        if !path
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && !m.is_symlink())
-        {
-            continue;
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(info) if info.is_file() && !info.is_symlink() => {}
+            _ => return None,
         }
-        super::guard::safe_path(&path).ok()?;
-        let reader = BufReader::new(File::open(path).ok()?.take(256 * 1024));
-        for line in reader.lines().take(16).map_while(Result::ok) {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        if found.is_some() {
+            return None;
+        }
+        let stamp = super::guard::inspect(&path).ok()?;
+        let handle = super::guard::checked_reader(&path, &stamp)?;
+        let reader = BufReader::new(handle.take(1024 * 1024));
+        let mut cwd: Option<String> = None;
+        for line in reader.lines().take(32) {
+            let line = line.ok()?;
+            let Ok(row) = serde_json::from_str::<Locator>(&line) else {
                 continue;
             };
-            if v["sessionId"].as_str() != Some(id) {
+            if row.session_id.as_deref() != Some(id) {
                 continue;
             }
-            if let Some(dir) = v["cwd"].as_str().filter(|v| plausible_path(v)) {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(Attribution::verified(id, dir, vec![dir.into()]));
-                break;
+            let Some(dir) = row.cwd.filter(|v| plausible_path(v)) else {
+                continue;
+            };
+            if cwd
+                .as_ref()
+                .is_some_and(|previous| Path::new(previous) != Path::new(&dir))
+            {
+                return None;
             }
+            cwd.get_or_insert(dir);
         }
+        let dir = cwd?;
+        found = Some(Attribution::verified(id, &dir, vec![dir.clone()]));
     }
     found
 }
 
 fn read_kimi(base: &Path, id: &str) -> Option<Attribution> {
     let file = base.join("kimi.json");
-    if super::guard::inspect(&file).ok()?.length > 1024 * 1024 {
-        return None;
-    }
-    let meta: Value = serde_json::from_reader(BufReader::new(File::open(file).ok()?)).ok()?;
+    let stamp = super::guard::inspect(&file).ok()?;
+    let meta: Value =
+        serde_json::from_str(&super::guard::checked_text(&file, &stamp, 1024 * 1024)?).ok()?;
     let mut matching = meta["work_dirs"]
         .as_array()?
         .iter()
@@ -311,10 +301,16 @@ pub fn resolve(agent: &str, id: &str) -> Option<Attribution> {
     }
     match agent {
         "Codex" => read_codex(&origin_dir("CODEX_HOME", ".codex")?, id),
-        "Claude Code" => read_claude(&origin_dir("CLAUDE_CONFIG_DIR", ".claude")?, id),
+        "Claude Code" => {
+            read_session_record(&origin_dir("CLAUDE_CONFIG_DIR", ".claude")?, id, None)
+        }
+        "iFlow CLI" => read_session_record(&origin_dir("IFLOW_HOME", ".iflow")?, id, None),
         "OpenCode" => read_opencode(id),
         "DeepSeek Harness" => read_dsh(&origin_dir("DSH_HOME", ".dsh")?, id),
         "Qwen Code" => read_session_record(&origin_dir("QWEN_HOME", ".qwen")?, id, Some("chats")),
+        "Kimi Code" if id.starts_with("ses_") || id.starts_with("session_") => {
+            kimi::resolve(&origin_dir("KIMI_CODE_HOME", ".kimi-code")?, id)
+        }
         "Kimi Code" => read_kimi(&origin_dir("KIMI_SHARE_DIR", ".kimi")?, id),
         "CodeBuddy" => {
             read_session_record(&origin_dir("CODEBUDDY_CONFIG_DIR", ".codebuddy")?, id, None)
@@ -333,7 +329,7 @@ pub(super) fn marker(agent: &str, name: &str) -> bool {
             | ("OpenCode", "OPENCODE_SESSION_ID")
             | ("DeepSeek Harness", "DSH_SESSION_ID")
             | ("Qwen Code", "QWEN_CODE_SESSION_ID" | "QWEN_SESSION_ID")
-            | ("Kimi Code", "KIMI_SESSION_ID")
+            | ("Kimi Code", "KIMI_SESSION_ID" | "KIMI_CODE_SESSION_ID")
             | ("CodeBuddy", "CODEBUDDY_SESSION_ID")
             | ("Qoder CLI", "QODER_SESSION_ID")
             | ("TRAE CLI", "TRAECLI_SESSION_ID" | "TRAE_THREAD_ID")
@@ -345,6 +341,36 @@ pub(super) fn marker(agent: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ambiguous_records_never_silently_select_the_first_project() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let id = "session_test_12345678";
+        assert!(marker("iFlow CLI", "IFLOW_SESSION_ID"));
+        assert!(!marker("iFlow CLI", "IFLOW_CWD"));
+        assert!(marker("Kimi Code", "KIMI_CODE_SESSION_ID"));
+        assert!(!marker("Kimi Code", "KIMI_CODE_WORKSPACE_ID"));
+        let a = root.path().join("projects/a");
+        let b = root.path().join("projects/b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let one = serde_json::json!({"sessionId":id,"cwd":a,"message":{"role":"user"}});
+        let other = serde_json::json!({"sessionId":id,"cwd":b});
+        let path = a.join(format!("{id}.jsonl"));
+        fs::write(&path, format!("{one}\n{one}\n")).unwrap();
+        assert_eq!(
+            read_session_record(root.path(), id, None)
+                .unwrap()
+                .workspace
+                .as_deref(),
+            a.to_str()
+        );
+        fs::write(&path, format!("{one}\n{other}\n")).unwrap();
+        assert!(read_session_record(root.path(), id, None).is_none());
+        fs::write(&path, format!("{one}\n")).unwrap();
+        fs::write(b.join(format!("{id}.jsonl")), format!("{one}\n")).unwrap();
+        assert!(read_session_record(root.path(), id, None).is_none());
+    }
     #[test]
     fn dsh_and_qwen_require_exact_match() {
         let tmp = tempfile::tempdir().unwrap();

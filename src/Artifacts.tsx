@@ -29,6 +29,8 @@ import type { Artifact, Decision, Inventory, PageProps, T } from './types'
 import { describe } from './domain'
 import { AgentIcon, Choice, Empty, Message, Modal } from './ui'
 import { importReceipt, openApps, reveal, send } from './native'
+import { Recovery } from './Recovery'
+import { ProjectAccounts } from './ProjectAccounts'
 import {
   bytes,
   category,
@@ -62,6 +64,7 @@ const sum = (items: Artifact[], t: T) => {
     .join(' · ')
 }
 const actionNames = (t: T) => ({
+  acknowledgeMove: t('确认新位置', 'Accept new location'),
   keep: t('保留', 'Keep'),
   reopen: t('移回待处理', 'Reopen'),
   hold: t('移入回收区', 'Set aside'),
@@ -163,6 +166,30 @@ function Detail({
           {item.registry ? t('注册表路径', 'Registry path') : t('实际落盘路径', 'Actual file path')}
         </dt>
         <dd>{pathName(item, t)}</dd>
+        {item.movedFrom && (
+          <>
+            <dt>{t('最初创建位置', 'Created at')}</dt>
+            <dd>{item.movedFrom}</dd>
+          </>
+        )}
+        {item.uses?.length > 0 && (
+          <>
+            <dt>{t('关联使用记录', 'Related uses')}</dt>
+            <dd>
+              {item.uses.map((u) => (
+                <div key={u.session + u.project} className="usage-row">
+                  {u.agent} ·{' '}
+                  {u.source === 'execution'
+                    ? t('启动程序', 'Launched')
+                    : t('重叠创建回执', 'Overlapping receipt')}{' '}
+                  · {new Date(u.at).toLocaleString()}
+                  <br />
+                  {u.project} · {u.session}
+                </div>
+              ))}
+            </dd>
+          </>
+        )}
         {item.state === 'held' && (
           <>
             <dt>{t('回收区位置', 'Held at')}</dt>
@@ -187,25 +214,43 @@ function Detail({
         </dd>
       </dl>
       <p className="help box-note">
-        {c.conflict
-          ? t('检测到冲突的会话 ID，不推断归属。', 'Conflicting session IDs. No inferred owner.')
-          : item.relative
+        {item.shared
+          ? t(
+              '其他工作区也有使用或重叠回执，已锁定直接清理。',
+              'Another workspace has usage evidence or an overlapping receipt. Cleanup is locked.',
+            )
+          : item.needsReview
             ? t(
-                '系统只报告了相对键名。已核实新建操作，根键未知，因此不允许清理。',
-                'Windows reported a relative name. Creation is confirmed, but the hive is unknown. Cleanup is disabled.',
+                '核实到同一文件移动至新位置。确认位置后仍需单独选择是否处理。',
+                'The same file moved. Review this location before choosing any further action.',
               )
-            : item.protected
-              ? t(
-                  '此项受保护，可能由多个程序共享或包含未核实内容。',
-                  'Protected item. It may be shared or contain unverified data.',
-                )
-              : t(
-                  '工作区归属来自已核实的会话。安装目录只表示文件存放位置。',
-                  'The verified session determines the workspace. The destination only identifies where the file lives.',
-                )}
+            : c.conflict
+              ? t('检测到冲突的会话 ID，不推断归属。', 'Conflicting session IDs. No inferred owner.')
+              : item.relative
+                ? t(
+                    '系统只报告了相对键名。已核实新建操作，根键未知，因此不允许清理。',
+                    'Windows reported a relative name. Creation is confirmed, but the hive is unknown. Cleanup is disabled.',
+                  )
+                : item.protected
+                  ? t(
+                      '此项受保护，可能由多个程序共享或包含未核实内容。',
+                      'Protected item. It may be shared or contain unverified data.',
+                    )
+                  : t(
+                      '工作区归属来自已核实的会话。安装目录只表示文件存放位置。',
+                      'The verified session determines the workspace. The destination only identifies where the file lives.',
+                    )}
       </p>
       {error && <Message error>{error}</Message>}
       <div className="dialog-actions split">
+        {item.needsReview && (
+          <button
+            className="button outline-primary"
+            onClick={() => choose({ action: 'acknowledgeMove', items: [item] })}
+          >
+            {t('确认新位置', 'Accept new location')}
+          </button>
+        )}
         {item.state !== 'held' && (
           <button className="text-button" onClick={() => choose({ action: 'forget', items: [item] })}>
             {t('仅移除记录', 'Forget receipt only')}
@@ -257,8 +302,8 @@ function CaptureDialog({ t, close, enable }: { t: T; close: () => void; enable: 
         </li>
         <li>
           {t(
-            '普通权限下按会话 ID 匹配本地工作区。数据库只留来源、路径、大小等元数据，不留对话或键值内容。',
-            'Conversation IDs are matched locally without elevation. Only metadata is stored, never prompt or registry value contents.',
+            '普通权限下按会话 ID 核对工作区。已登记工具的启动可标记共享风险。数据库只留创建和使用元数据，不留对话或键值内容。',
+            'Match workspaces locally. Launches of receipted tools can flag sharing. Only metadata is stored, never prompts or registry value contents.',
           )}
         </li>
         <li>
@@ -296,6 +341,10 @@ function ChoiceDialog({
   const { action, items } = selection
   const names = actionNames(t)
   const copy = {
+    acknowledgeMove: t(
+      '只确认同一文件的新位置。原位置和新位置均不会被改动。若有共享或系统保护，限制继续生效。',
+      'Accept this location without modifying any file. Shared and system protections remain in effect.',
+    ),
     hold: t(
       '只移动下列已核实的单个文件或注册表叶键。回收区位于原目录或同级键下，可还原，暂不释放磁盘空间。移动依赖可能影响正在使用它的项目。',
       'Only the listed files or leaf keys will be set aside beside the originals. Space is not freed until permanent deletion. Moving a dependency may break a project.',
@@ -345,7 +394,41 @@ function ChoiceDialog({
   )
 }
 
-export function Artifacts({ data, t, change }: PageProps) {
+export function Artifacts(props: PageProps) {
+  const [scope, setScope] = useState<string | null | undefined>(undefined)
+  const [book, setBook] = useState(false)
+  if (book)
+    return (
+      <ProjectAccounts
+        {...props}
+        back={() => {
+          setBook(false)
+          setScope(undefined)
+        }}
+        open={(p) => {
+          setScope(p)
+          setBook(false)
+        }}
+      />
+    )
+  return (
+    <InventoryView
+      {...props}
+      key={JSON.stringify(scope)}
+      scope={scope}
+      showBook={() => setBook(true)}
+      clearScope={() => setScope(undefined)}
+    />
+  )
+}
+function InventoryView({
+  data,
+  t,
+  change,
+  scope,
+  showBook,
+  clearScope,
+}: PageProps & { scope: string | null | undefined; showBook: () => void; clearScope: () => void }) {
   const [inventory, setInventory] = useState<Inventory>(initial)
   const [loading, setLoading] = useState(true)
   const [feedback, setFeedback] = useState<{ error: boolean; text: string } | null>(null)
@@ -361,46 +444,80 @@ export function Artifacts({ data, t, change }: PageProps) {
   const [choice, setChoice] = useState<Selection | null>(null)
   const [start, setStart] = useState(false)
   const [help, setHelp] = useState(false)
+  const [recovery, setRecovery] = useState(false)
   const [busy, setBusy] = useState(false)
   const revision = data.audit.revision
   const live = data.audit.live
   const windows = data.platform.platform === 'windows'
-  const recording = live.status === 'on' || live.status === 'starting'
+  const stopping = live.status === 'stopping'
+  const recording = live.status === 'on' || live.status === 'starting' || stopping
   const order = useRef(0)
   const browsingHistory = useRef(false)
+  const lastCheck = useRef(0)
+  const [ready, setReady] = useState(false)
+  const suppressed =
+    busy ||
+    !!choice ||
+    !!preview ||
+    help ||
+    recovery ||
+    start ||
+    selected.length > 0 ||
+    expanded.length > 0
+  const newer = ready && revision > inventory.revision
+  const reviewActive = useRef(false)
+  useEffect(() => {
+    reviewActive.current = suppressed || data.background
+  }, [suppressed, data.background])
   const load = useCallback(
-    async (before?: number) => {
+    async (before?: number, automatic = false) => {
       const n = ++order.current
-      browsingHistory.current = Boolean(before)
       setLoading(true)
       try {
         const v = await send<Inventory>(
-          before ? { type: 'earlierArtifacts', before } : { type: 'artifacts' },
+          scope !== undefined
+            ? { type: 'projectFiles', project: scope, before }
+            : before
+              ? { type: 'earlierArtifacts', before }
+              : { type: 'artifacts' },
         )
-        if (order.current === n)
+        if (order.current === n && !(automatic && reviewActive.current)) {
+          lastCheck.current = performance.now()
+          browsingHistory.current = Boolean(before)
+          setReady(true)
           setInventory((prev) =>
             before
-              ? { ...v, items: [...prev.items, ...v.items], excluded: prev.excluded + v.excluded }
+              ? {
+                  ...v,
+                  revision: prev.revision,
+                  items: [...prev.items, ...v.items],
+                  excluded: prev.excluded + v.excluded,
+                }
               : v,
           )
+          if (!before) {
+            setSelected([])
+            setExpanded([])
+          }
+        }
       } catch (e) {
         if (order.current === n) setFeedback({ error: true, text: describe(String(e), t) })
       } finally {
         if (order.current === n) setLoading(false)
       }
     },
-    [t],
+    [t, scope],
   )
   useEffect(() => {
-    if (browsingHistory.current) return
-    const timer = window.setTimeout(
-      () => {
-        if (!browsingHistory.current) void load()
-      },
-      revision ? 300 : 0,
-    )
+    // Pin the list during review. Avoid repeated disk revalidation after
+    // writes or while minimized, then coalesce bursts into a single refresh.
+    if (data.background || browsingHistory.current || suppressed || (ready && !newer)) return
+    const delay = ready ? Math.max(0, 5000 - (performance.now() - lastCheck.current)) : 0
+    const timer = window.setTimeout(() => {
+      if (!browsingHistory.current && !reviewActive.current) void load(undefined, true)
+    }, delay)
     return () => window.clearTimeout(timer)
-  }, [load, revision])
+  }, [load, ready, newer, data.background, suppressed])
   useEffect(() => {
     setSelected([])
     setLimit(60)
@@ -413,7 +530,7 @@ export function Artifacts({ data, t, change }: PageProps) {
   )
   const items = useMemo(() => matching.filter((i) => i.state === tab), [matching, tab])
   const list = useMemo(() => groups(items), [items])
-  const scope = useMemo(() => footprint(items), [items])
+  const totalsForTab = useMemo(() => footprint(items), [items])
   const projects = Array.from(new Set(all.map((i) => i.project ?? '?')))
   const agents = Array.from(new Set(all.map((i) => i.agent)))
   const selectedSet = useMemo(() => new Set(selected), [selected])
@@ -461,13 +578,18 @@ export function Artifacts({ data, t, change }: PageProps) {
       const v = await importReceipt()
       if (v) {
         setFeedback({
-          error: false,
-          text: v.count
-            ? t('已导入 ', 'Imported ') + v.count + t(' 条核实记录', ' verified receipts')
-            : t(
-                '没有找到新的可核实记录。仅接受成功新建且内容仍吻合的文件。',
-                'No new verified receipts. Only successful file additions with matching contents qualify.',
-              ),
+          error: !!v.error,
+          text: v.error
+            ? t(
+                '已导入 ' + v.count + ' 条，部分未完成。',
+                'Imported ' + v.count + ' receipts. Some records could not be imported. ',
+              ) + describe(v.error, t)
+            : v.count
+              ? t('已导入 ', 'Imported ') + v.count + t(' 条核实记录', ' verified receipts')
+              : t(
+                  '没有找到新的可核实记录。仅接受成功新建且内容仍吻合的文件。',
+                  'No new verified receipts. Only successful file additions with matching contents qualify.',
+                ),
         })
         void load()
       }
@@ -509,21 +631,21 @@ export function Artifacts({ data, t, change }: PageProps) {
             <File className="blue" />
             {t('已核实文件', 'Verified files')}
           </div>
-          <strong>{scope.files}</strong>
+          <strong>{totalsForTab.files}</strong>
         </div>
         <div className="metric">
           <div className="metric-label">
             <Database className="green" />
             {t('磁盘占用', 'Disk usage')}
           </div>
-          <strong>{bytes(scope.allocated)}</strong>
+          <strong>{bytes(totalsForTab.allocated)}</strong>
         </div>
         <div className="metric">
           <div className="metric-label">
             <Grid2X2 className="violet" />
             {t('注册表值数据', 'Verified value data')}
           </div>
-          <strong>{bytes(scope.registry)}</strong>
+          <strong>{bytes(totalsForTab.registry)}</strong>
         </div>
         <div className="audit-tools">
           <button
@@ -538,12 +660,17 @@ export function Artifacts({ data, t, change }: PageProps) {
           {windows && (
             <button
               className={'button ' + (recording ? 'danger-outline' : '')}
+              disabled={stopping}
               onClick={() =>
                 recording ? void change({ type: 'capture', enabled: false }) : setStart(true)
               }
             >
               {recording ? <Square /> : <Play />}
-              {recording ? t('停止采集', 'Stop capture') : t('开启采集', 'Start capture')}
+              {stopping
+                ? t('正在收尾', 'Finishing')
+                : recording
+                  ? t('停止采集', 'Stop capture')
+                  : t('开启采集', 'Start capture')}
             </button>
           )}
         </div>
@@ -561,25 +688,55 @@ export function Artifacts({ data, t, change }: PageProps) {
           <CircleHelp />
         </button>
         <div className="push inline">
+          <button className="text-button recovery-link" onClick={showBook}>
+            <Database />
+            {t('项目账单', 'Projects')}
+          </button>
+          <button className="text-button recovery-link" onClick={() => setRecovery(true)}>
+            <Undo2 />
+            {t('异常与恢复', 'Recovery review')}
+          </button>
           {recording && (
             <span className="green">
-              {live.status === 'starting'
-                ? t('等待确认', 'Awaiting approval')
-                : t('采集中', 'Capturing')}
+              {stopping
+                ? t('保存最后一批记录', 'Saving final records')
+                : live.status === 'starting'
+                  ? t('等待确认', 'Awaiting approval')
+                  : t('采集中', 'Capturing')}
               {data.audit.pending ? ' · ' + data.audit.pending + t(' 项核实中', ' pending') : ''}
             </span>
           )}
           <button
             className="icon-button"
             onClick={() => void load()}
+            disabled={loading || busy}
             aria-label={t('刷新清单', 'Refresh list')}
           >
             <RefreshCw />
           </button>
         </div>
       </div>
+      {recovery && (
+        <Recovery
+          t={t}
+          close={() => {
+            setRecovery(false)
+            void load()
+          }}
+        />
+      )}
+      {scope !== undefined && (
+        <div className="page-note project-context">
+          <span>
+            {t('工作区', 'Workspace')} · {scope || t('未核实', 'Unknown')}
+          </span>
+          <button className="text-button" onClick={clearScope}>
+            {t('查看全部项目', 'All projects')}
+          </button>
+        </div>
+      )}
       {live.error && (
-        <Message error>{t('采集未启动', 'Capture unavailable') + ' · ' + live.error}</Message>
+        <Message error>{t('采集异常', 'Capture issue') + ' · ' + describe(live.error, t)}</Message>
       )}
       {live.status === 'on' && (!live.registry || !live.files) && (
         <Message error>
@@ -588,9 +745,10 @@ export function Artifacts({ data, t, change }: PageProps) {
             : t('文件事件不可用', 'File capture unavailable')}
         </Message>
       )}
-      {live.dropped > 0 && (
+      {(live.dropped > 0 || data.audit.skipped > 0) && (
         <Message error>
           {t('部分事件丢失，清单可能不完整。', 'Some events were dropped. The list may be incomplete.')}
+          {' · ' + (live.dropped + (data.audit.skipped || 0))}
         </Message>
       )}
       {data.audit.warning && <Message error>{describe(data.audit.warning, t)}</Message>}
@@ -639,17 +797,19 @@ export function Artifacts({ data, t, change }: PageProps) {
               ]}
             />
           )}
-          <Choice
-            value={workspace}
-            set={setWorkspace}
-            label={t('工作区', 'Workspace')}
-            options={[
-              ['', t('全部项目', 'All projects')],
-              ...projects.map(
-                (v) => [v, v === '?' ? t('归属未核实', 'Unverified') : v] as [string, string],
-              ),
-            ]}
-          />
+          {scope === undefined && (
+            <Choice
+              value={workspace}
+              set={setWorkspace}
+              label={t('工作区', 'Workspace')}
+              options={[
+                ['', t('全部项目', 'All projects')],
+                ...projects.map(
+                  (v) => [v, v === '?' ? t('归属未核实', 'Unverified') : v] as [string, string],
+                ),
+              ]}
+            />
+          )}
           <Choice
             value={kind}
             set={setKind}
@@ -661,10 +821,10 @@ export function Artifacts({ data, t, change }: PageProps) {
           />
         </div>
       </div>
-      {browsingHistory.current && inventory.revision !== revision && (
+      {newer && (browsingHistory.current || suppressed) && (
         <div className="page-note">
           <span>{t('有新的产物记录', 'New receipts available')}</span>
-          <button className="text-button" onClick={() => void load()}>
+          <button className="text-button" disabled={busy || loading} onClick={() => void load()}>
             {t('刷新到最新', 'Refresh latest')}
           </button>
         </div>
@@ -772,6 +932,11 @@ export function Artifacts({ data, t, change }: PageProps) {
                         <span>
                           <b>
                             {sub ? shortDir(i.path) : i.title}
+                            {i.shared
+                              ? t(' · 共享', ' · Shared')
+                              : i.needsReview
+                                ? t(' · 已移动', ' · Moved')
+                                : ''}
                             {!sub && i.manifest
                               ? ' · ' +
                                 t('已核实 ', 'verified ') +

@@ -305,6 +305,8 @@ pub struct ProcessRow {
     pub elapsed: u64,
     pub cpu: f32,
     pub memory_mib: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_mib: Option<f64>,
     pub ports: Vec<String>,
     pub alerts: Vec<&'static str>,
     pub control: Option<ExternalIdentity>,
@@ -316,6 +318,11 @@ pub struct ExternalIdentity {
     pub birth: String,
     pub limit: Option<u8>,
     pub resident_cap_mib: Option<u64>,
+    /// Positive values are enforced hard caps. Zero is a soft working-set
+    /// target and None means Windows could not report the current setting.
+    pub system_resident_mib: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soft_recovery: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -324,6 +331,7 @@ pub enum ExternalAction {
     Limit { cpu: u8 },
     Resident { mib: u64 },
     ReleaseResident,
+    RestoreSoft { change: u32 },
     Release,
     Stop,
 }
@@ -350,6 +358,13 @@ pub struct Selected {
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Request {
     Snapshot,
+    Poll {
+        after: u64,
+        epoch: u64,
+    },
+    CompactTray {
+        enabled: bool,
+    },
     Guardian {
         enabled: bool,
     },
@@ -374,6 +389,19 @@ pub enum Request {
     CancelBenchmark,
     ClearHistory,
     Artifacts,
+    Accounts {
+        before: Option<i64>,
+    },
+    ProjectFiles {
+        project: Option<String>,
+        before: Option<i64>,
+    },
+    FindMoves {
+        before: Option<i64>,
+    },
+    Recovery {
+        before: Option<i64>,
+    },
     EarlierArtifacts {
         before: i64,
     },

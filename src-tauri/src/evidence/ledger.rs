@@ -1,12 +1,12 @@
 //! Local creation ledger. The frontend can select existing row IDs. There is
 //! intentionally no API for adding arbitrary paths or claiming ownership.
+mod accounts;
 mod distributions;
 use super::{
     LiveInfo, Origin, Proof,
     guard::{self, Stamp},
     keys,
     projects::{Basis, Projects},
-    receipts,
 };
 #[cfg(test)]
 use crate::model::now_ms;
@@ -15,8 +15,9 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -29,6 +30,7 @@ pub enum Decision {
     Restore,
     Purge,
     Forget,
+    AcknowledgeMove,
 }
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +48,61 @@ struct Item {
     location: String,
     kind: String,
     title: String,
+    #[serde(default)]
+    moved_from: Option<String>,
+    #[serde(default)]
+    needs_review: bool,
+    #[serde(default)]
+    shared: bool,
+    #[serde(default)]
+    uses: Vec<Usage>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Usage {
+    agent: String,
+    project: String,
+    at: u64,
+    session: String,
+    source: String,
+}
+impl Item {
+    fn blocked(&self) -> bool {
+        self.stamp.protected || self.needs_review || self.shared
+    }
+    fn record_use(&mut self, p: &Proof, source: &str) -> bool {
+        if self.status == Status::Held
+            || p.at < self.proof.at
+            || !p.context.session_verified
+            || p.context.conflict
+        {
+            return false;
+        }
+        let (Some(project), Some(session)) = (&p.project, &p.context.session_id) else {
+            return false;
+        };
+        if self.proof.project.as_ref().is_none_or(|x| {
+            if cfg!(windows) {
+                !x.eq_ignore_ascii_case(project)
+            } else {
+                x != project
+            }
+        }) {
+            self.shared = true;
+        }
+        self.uses
+            .retain(|v| v.project != *project || v.session != *session);
+        if self.uses.len() >= 16 {
+            self.uses.remove(0);
+        }
+        self.uses.push(Usage {
+            agent: p.agent.clone(),
+            project: project.clone(),
+            at: p.at,
+            session: session.clone(),
+            source: source.into(),
+        });
+        true
+    }
 }
 #[derive(Clone)]
 struct Pending {
@@ -59,12 +116,17 @@ pub struct Audit {
     capture: super::win::Capture,
     #[cfg(not(windows))]
     platform: LiveInfo,
-    pending: BTreeMap<String, Pending>,
+    pending: BTreeMap<Arc<str>, Pending>,
+    // Exactly one deadline per pending object. Both indices share the path.
+    // No scan of thousands of fresh entries on a 250 ms capture tick.
+    deadlines: BTreeSet<(Instant, Arc<str>)>,
     resolver: Projects,
     revision: u64,
     count: u64,
     warning: Option<String>,
     last_slice: Instant,
+    retry_write: Option<Instant>,
+    skipped: u64,
     #[cfg(windows)]
     watched: Instant,
     #[cfg(windows)]
@@ -178,7 +240,7 @@ fn supported(p: &Proof) -> bool {
         return false;
     }
     match p.origin {
-        Origin::KernelFile | Origin::KernelKey | Origin::KernelValue => {
+        Origin::KernelFile | Origin::KernelKey | Origin::KernelValue | Origin::KernelExecution => {
             matches!(
                 p.agent.as_str(),
                 "Codex"
@@ -220,7 +282,7 @@ fn matches_birth(p: &Proof, s: &Stamp) -> bool {
     match p.origin {
         Origin::KernelFile => s.created != 0 && s.created.abs_diff(p.at) <= 25,
         Origin::KernelKey => true,
-        Origin::KernelValue => false,
+        Origin::KernelValue | Origin::KernelExecution => false,
         Origin::CodexPatch | Origin::ClaudeWrite => {
             s.created != 0 && s.created.abs_diff(p.at) <= 30_000
         }
@@ -292,7 +354,8 @@ fn representation(id: i64, item: &Item) -> Value {
     json!({"id":id,"path":p.path,"location":item.location,"title":item.title,"kind":item.kind,"agent":p.agent,
         "at":p.at,"pid":p.pid,"rootPid":p.root_pid,"chain":p.chain,"project":p.project,"basis":item.basis,"context":p.context,
         "origin":p.origin,"length":item.stamp.length,"allocation":item.stamp.allocation,
-        "protected":item.stamp.protected,"state":item.status,"registry":registry,
+        "protected":item.blocked(),"state":item.status,"registry":registry,
+        "shared":item.shared,"uses":item.uses,"movedFrom":item.moved_from,"needsReview":item.needs_review,
         "partial":registry && (relative||item.stamp.protected),"relative":relative})
 }
 
@@ -321,11 +384,14 @@ impl Audit {
             #[cfg(not(windows))]
             platform: Default::default(),
             pending: BTreeMap::new(),
+            deadlines: BTreeSet::new(),
             resolver: Default::default(),
             revision: 0,
             count,
             warning: None,
             last_slice: Instant::now(),
+            retry_write: None,
+            skipped: 0,
             #[cfg(windows)]
             watched: Instant::now(),
             #[cfg(windows)]
@@ -349,13 +415,17 @@ impl Audit {
         let info = &self.capture.info;
         #[cfg(not(windows))]
         let info = &self.platform;
-        json!({"live":info,"count":self.count,"revision":self.revision,"pending":self.pending.len(),"warning":self.warning})
+        json!({"live":info,"count":self.count,"revision":self.revision,"pending":self.pending.len(),"skipped":self.skipped,"warning":self.warning})
     }
     pub fn toggle(&mut self, enabled: bool) -> DyResult<()> {
         #[cfg(windows)]
         {
             if enabled {
+                if self.capture.connected() {
+                    return Err("alreadyRecording".into());
+                }
                 self.warning = None;
+                self.skipped = 0;
                 self.resolver = Projects::default();
                 self.capture.start(true)?;
             } else {
@@ -371,26 +441,79 @@ impl Audit {
             Err("unsupported".into())
         }
     }
-    pub fn flush_pending(&mut self, db: &Store) {
-        let pending = std::mem::take(&mut self.pending);
-        let mut rows = pending
-            .into_values()
-            .map(|entry| (entry.proof, entry.basis))
-            .peekable();
-        while rows.peek().is_some() {
-            if let Err(err) = self.batch(db, rows.by_ref().take(128)) {
-                self.warning = Some(err);
-                break;
+    pub fn finish_capture(&mut self, db: &Store) -> DyResult<()> {
+        #[cfg(not(windows))]
+        let complete = true;
+        #[cfg(windows)]
+        let complete = {
+            let mut complete = true;
+            self.capture.request_stop();
+            let start = Instant::now();
+            while self.capture.connected() {
+                let events = self.capture.drain();
+                if events.is_empty() && self.capture.connected() {
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+                for event in events {
+                    self.ingest(db, event)
+                }
+                if start.elapsed() > Duration::from_secs(32) {
+                    self.capture.stop();
+                    complete = false;
+                    break;
+                }
             }
+            if self.capture.info.status == "error" {
+                complete = false;
+            }
+            self.tools = Default::default();
+            self.resolver = Projects::default();
+            self.capture.stop();
+            complete
+        };
+        self.flush_pending(db)?;
+        if !complete {
+            self.warning = Some("captureIncomplete".into());
+            return Err("captureIncomplete".into());
         }
+        Ok(())
     }
-    pub fn import(&mut self, db: &mut Store, path: &Path) -> DyResult<Value> {
-        let proofs = receipts::read(path)?;
-        let mut accepted = 0usize;
-        for group in proofs.chunks(128) {
-            accepted += self.batch(db, group.iter().cloned().map(|p| (p, Basis::Session)))?;
+    pub fn flush_pending(&mut self, db: &Store) -> DyResult<()> {
+        while !self.pending.is_empty() {
+            let batch = self.take_ready(Instant::now() + Duration::from_secs(2));
+            if batch.is_empty() {
+                return Err("pendingStorage".into());
+            }
+            self.commit_pending(db, batch)?;
         }
-        Ok(json!({"count":accepted}))
+        Ok(())
+    }
+    fn commit_pending(&mut self, db: &Store, batch: Vec<(Proof, Basis)>) -> DyResult<()> {
+        if self.batch(db, batch.iter().cloned()).is_err() {
+            let now = Instant::now();
+            for (p, basis) in batch {
+                let k = Self::lookup(&p);
+                self.deadlines.insert((now, k.clone()));
+                self.pending.insert(
+                    k,
+                    Pending {
+                        proof: p,
+                        basis,
+                        received: now,
+                    },
+                );
+            }
+            self.retry_write = Some(now);
+            self.warning = Some("pendingStorage".into());
+            return Err("pendingStorage".into());
+        }
+        if self.retry_write.take().is_some() && self.warning.as_deref() == Some("pendingStorage") {
+            self.warning = None;
+        }
+        Ok(())
+    }
+    pub(super) fn import_batch(&mut self, db: &Store, items: Vec<Proof>) -> DyResult<usize> {
+        self.batch(db, items.into_iter().map(|p| (p, Basis::Session)))
     }
     fn batch(&mut self, db: &Store, rows: impl Iterator<Item = (Proof, Basis)>) -> DyResult<usize> {
         let before = (self.count, self.revision);
@@ -410,9 +533,22 @@ impl Audit {
         }
         result
     }
-    fn store_one(&mut self, db: &Store, p: Proof, basis: Basis) -> DyResult<bool> {
-        if !supported(&p) || p.origin == Origin::KernelValue {
+    fn store_one(&mut self, db: &Store, mut p: Proof, basis: Basis) -> DyResult<bool> {
+        if !supported(&p) || matches!(p.origin, Origin::KernelValue | Origin::KernelExecution) {
             return Ok(false);
+        }
+        let mut moved_from = None;
+        if p.origin == Origin::KernelFile
+            && let Some(previous) = p.verified_file.as_ref()
+            && !guard::inspect(Path::new(&p.path)).is_ok_and(|v| v.identity == previous.identity)
+        {
+            let Some(new_path) = guard::relocated(Path::new(&p.path), previous) else {
+                return Ok(false);
+            };
+            moved_from = Some(std::mem::replace(
+                &mut p.path,
+                new_path.display().to_string(),
+            ));
         }
         let Ok(meta) = stamp(&p, &p.path) else {
             return Ok(false);
@@ -444,11 +580,40 @@ impl Audit {
             status: Status::New,
             kind,
             title,
+            needs_review: moved_from.is_some(),
+            moved_from,
+            shared: false,
+            uses: vec![],
         };
-        if let Some((_id, raw)) = found {
-            let old = decode(&raw)?;
-            if old.status == Status::Held || old.stamp == item.stamp {
+        if let Some((old_id, raw)) = found {
+            let mut old = decode(&raw)?;
+            if old.stamp == item.stamp {
+                if (old.proof.project != item.proof.project || old.proof.agent != item.proof.agent)
+                    && old.record_use(&item.proof, "receipt")
+                {
+                    db.conn
+                        .execute(
+                            "UPDATE receipts SET record=?1 WHERE id=?2",
+                            params![encode(&old)?, old_id],
+                        )
+                        .map_err(fail)?;
+                    self.revision += 1;
+                }
                 return Ok(false);
+            }
+            if old.status == Status::Held
+                || (old.stamp.identity != item.stamp.identity
+                    && old.proof.origin != Origin::KernelKey)
+            {
+                // A new file created at the former location must not replace
+                // the original's undo record. Retain both under separate IDs.
+                db.conn
+                    .execute(
+                        "UPDATE receipts SET path_key=?1 WHERE id=?2",
+                        params![format!("held/{old_id}"), old_id],
+                    )
+                    .map_err(fail)?;
+                self.count += 1;
             }
             // Assign a new ID on replacement so an old open confirmation cannot act on it.
             db.conn
@@ -470,20 +635,37 @@ impl Audit {
         Ok(true)
     }
 
+    fn lookup(p: &Proof) -> Arc<str> {
+        match (p.origin, p.registry_event) {
+            (Origin::KernelKey | Origin::KernelValue, Some(seq)) => {
+                format!("key/{:?}/{seq}", p.lineage)
+            }
+            _ => format!("{:?}/{}", p.lineage, p.path.to_lowercase()),
+        }
+        .into()
+    }
+    fn ingest(&mut self, db: &Store, mut p: Proof) {
+        if p.origin == Origin::KernelExecution {
+            if let Err(e) = self.track_execution(db, &mut p) {
+                self.warning = Some(e);
+            }
+            return;
+        }
+        self.receive(p);
+    }
+
     fn receive(&mut self, mut p: Proof) {
         if !supported(&p) {
+            return;
+        }
+        if p.origin == Origin::KernelExecution {
             return;
         }
         #[cfg(windows)]
         if matches!(p.origin, Origin::KernelKey | Origin::KernelValue) {
             p.path = keys::short_hive(&p.path);
         }
-        let lookup = match (p.origin, p.registry_event) {
-            (Origin::KernelKey | Origin::KernelValue, Some(seq)) => {
-                format!("key/{:?}/{seq}", p.lineage)
-            }
-            _ => format!("{:?}/{}", p.lineage, p.path.to_lowercase()),
-        };
+        let lookup = Self::lookup(&p);
         if p.origin == Origin::KernelValue {
             if let Some(entry) = self.pending.get_mut(&lookup)
                 && entry.proof.origin == Origin::KernelKey
@@ -501,20 +683,54 @@ impl Audit {
                         entry.proof.values.push(v)
                     }
                 }
+                self.deadlines.remove(&(entry.received, lookup.clone()));
                 entry.received = Instant::now();
+                self.deadlines.insert((entry.received, lookup));
             }
+            return;
+        }
+        if self.pending.contains_key(&lookup) {
             return;
         }
         if self.pending.len() >= 32_768 {
             self.warning = Some("captureBacklog".into());
+            self.skipped = self.skipped.saturating_add(1);
             return;
         }
         let basis = self.resolver.bind(&mut p);
-        self.pending.entry(lookup).or_insert(Pending {
-            proof: p,
-            received: Instant::now(),
-            basis,
-        });
+        if p.origin == Origin::KernelFile {
+            p.verified_file = guard::inspect(Path::new(&p.path))
+                .ok()
+                .filter(|v| matches_birth(&p, v));
+        }
+        let received = Instant::now();
+        self.deadlines.insert((received, lookup.clone()));
+        self.pending.insert(
+            lookup,
+            Pending {
+                proof: p,
+                received,
+                basis,
+            },
+        );
+    }
+    fn take_ready(&mut self, now: Instant) -> Vec<(Proof, Basis)> {
+        const SETTLE: Duration = Duration::from_millis(1800);
+        let mut batch = Vec::new();
+        while batch.len() < 120
+            && self
+                .deadlines
+                .first()
+                .is_some_and(|(created, _)| now.saturating_duration_since(*created) >= SETTLE)
+        {
+            let Some((_, key)) = self.deadlines.pop_first() else {
+                break;
+            };
+            if let Some(entry) = self.pending.remove(&key) {
+                batch.push((entry.proof, entry.basis));
+            }
+        }
+        batch
     }
     pub fn tick(&mut self, db: &mut Store) {
         #[cfg(windows)]
@@ -527,28 +743,20 @@ impl Audit {
             self.resolver.remember(self.tools.scan());
         }
         for event in events {
-            self.receive(event)
+            self.ingest(db, event)
         }
-        if self.pending.is_empty() || self.last_slice.elapsed() < Duration::from_millis(180) {
+        if self.pending.is_empty()
+            || self.last_slice.elapsed() < Duration::from_millis(180)
+            || self
+                .retry_write
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        {
             return;
         }
         self.last_slice = Instant::now();
-        let keys: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|(_, r)| r.received.elapsed() >= Duration::from_millis(1800))
-            .map(|(key, _)| key.clone())
-            .take(120)
-            .collect();
-        if !keys.is_empty() {
-            let batch: Vec<_> = keys
-                .into_iter()
-                .filter_map(|key| self.pending.remove(&key))
-                .map(|entry| (entry.proof, entry.basis))
-                .collect();
-            if let Err(e) = self.batch(db, batch.into_iter()) {
-                self.warning = Some(e)
-            }
+        let batch = self.take_ready(Instant::now());
+        if !batch.is_empty() {
+            let _ = self.commit_pending(db, batch);
         }
     }
 
@@ -556,22 +764,94 @@ impl Audit {
         self.page(db, i64::MAX)
     }
 
+    /// Report only the historical receipt and last known holding locations.
+    /// Never return unverified replacements as actionable files.
+    pub fn recovery(&self, db: &Store, before: i64) -> DyResult<Value> {
+        if before <= 0 {
+            return Err("invalidSelection".into());
+        }
+        let mut stmt=db.conn.prepare("SELECT r.id,r.record,m.target FROM receipts r LEFT JOIN moving m ON m.id=r.id WHERE r.id<?1 AND (m.id IS NOT NULL OR json_extract(r.record,'$.status')='held') ORDER BY r.id DESC LIMIT 129").map_err(fail)?;
+        let mut issues = vec![];
+        let mut last = before;
+        let mut next = None;
+        let rows = stmt
+            .query_map([before], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(fail)?;
+        for (n, row) in rows.enumerate() {
+            if n == 128 {
+                next = Some(last);
+                break;
+            }
+            let (id, text, journal) = row.map_err(fail)?;
+            last = id;
+            let item = decode(&text)?;
+            if !supported(&item.proof) {
+                continue;
+            }
+            let p = &item.proof;
+            let reason = if journal.is_some() && item.status != Status::Held && !stable(&item) {
+                "pendingMove"
+            } else if item.status != Status::Held {
+                continue;
+            } else {
+                match stamp(p, &item.location) {
+                    Ok(current) if current != item.stamp => "changed",
+                    Err(e) if e == "missingArtifact" => "missing",
+                    Err(_) => "locked",
+                    Ok(_) => match stamp(p, &p.path) {
+                        Ok(_) => "occupied",
+                        Err(e) if e == "missingArtifact" => continue,
+                        Err(_) => "destinationUnknown",
+                    },
+                }
+            };
+            let held = if item.status == Status::Held {
+                item.location.as_str()
+            } else {
+                journal.as_deref().unwrap_or(&item.location)
+            };
+            issues.push(json!({"id":id,"agent":p.agent,"project":p.project,"session":p.context.session_id,
+                "original":p.path,"held":held,"reason":reason,"registry":p.origin==Origin::KernelKey,"at":p.at}));
+        }
+        Ok(json!({"issues":issues,"nextBefore":next}))
+    }
+
     // Cap both filesystem revalidation and IPC allocation per request. Seek
     // by immutable row ID so inserts while viewing do not shift older pages.
     pub fn page(&self, db: &Store, before: i64) -> DyResult<Value> {
+        self.page_for(db, before, None)
+    }
+    pub fn page_for(
+        &self,
+        db: &Store,
+        before: i64,
+        project: Option<Option<String>>,
+    ) -> DyResult<Value> {
         if before <= 0 {
             return Err("invalidSelection".into());
         }
         const PAGE: usize = 256;
         let mut stmt = db
             .conn
-            .prepare("SELECT id,record FROM receipts WHERE id<?1 ORDER BY id DESC LIMIT ?2")
+            .prepare("SELECT id,record FROM receipts WHERE id<?1 AND (?3 OR json_extract(record,'$.proof.project') IS ?4) ORDER BY id DESC LIMIT ?2")
             .map_err(fail)?;
         let mut verified = vec![];
         let entries = stmt
-            .query_map(params![before, (PAGE + 1) as i64], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })
+            .query_map(
+                params![
+                    before,
+                    (PAGE + 1) as i64,
+                    project.is_none(),
+                    project.flatten()
+                ],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
             .map_err(fail)?;
         let mut excluded = 0u64;
         let mut next_before = None;
@@ -620,9 +900,10 @@ impl Audit {
             let allowed = match action {
                 Decision::Keep => item.status == Status::New,
                 Decision::Reopen => item.status == Status::Kept,
-                Decision::Hold => item.status == Status::New && !item.stamp.protected,
+                Decision::Hold => item.status == Status::New && !item.blocked(),
+                Decision::AcknowledgeMove => item.needs_review && item.status != Status::Held,
                 Decision::Restore | Decision::Purge => {
-                    item.status == Status::Held && !item.stamp.protected
+                    item.status == Status::Held && !item.blocked()
                 }
                 Decision::Forget => item.status != Status::Held,
             };
@@ -660,6 +941,7 @@ impl Audit {
             Decision::Keep => item.status = Status::Kept,
             Decision::Reopen => item.status = Status::New,
             Decision::Forget => {}
+            Decision::AcknowledgeMove => item.needs_review = false,
             Decision::Hold | Decision::Restore | Decision::Purge => {
                 let target = match action {
                     Decision::Restore => Some(item.proof.path.clone()),
@@ -702,6 +984,19 @@ impl Audit {
             }
         }
         let tx = db.conn.transaction().map_err(fail)?;
+        if action == Decision::Restore {
+            let original_key = key_of(&item.proof);
+            tx.execute(
+                "UPDATE receipts SET path_key='replaced/'||id WHERE path_key=?1 AND id<>?2",
+                params![original_key, id],
+            )
+            .map_err(fail)?;
+            tx.execute(
+                "UPDATE receipts SET path_key=?1 WHERE id=?2",
+                params![original_key, id],
+            )
+            .map_err(fail)?;
+        }
         let removed = matches!(action, Decision::Purge | Decision::Forget);
         if removed {
             tx.execute("DELETE FROM receipts WHERE id=?1", [id])
@@ -929,6 +1224,308 @@ mod tests {
             .decide(&mut db, vec![1], Decision::Restore)
             .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"recovery");
+    }
+    #[test]
+    #[cfg(windows)]
+    fn graceful_stop_drains_more_than_one_wire_batch() {
+        use super::super::{Wire, win::Capture};
+        let db = Store::memory().unwrap();
+        let mut a = Audit::new(&db).unwrap();
+        let mut messages = Vec::new();
+        for i in 0..5000 {
+            let mut p = proof(Path::new(&format!(r"REL\Software\Batch-{i}")), 1000 + i);
+            p.origin = Origin::KernelKey;
+            p.registry_event = Some(i);
+            messages.push(Wire::Proof { item: Box::new(p) });
+        }
+        messages.push(Wire::Stopped {
+            dropped: 0,
+            registry_stats: [5000; 4],
+        });
+        a.capture = Capture::queued(messages);
+        a.finish_capture(&db).unwrap();
+        assert_eq!(a.count, 5000);
+        assert_eq!(a.capture.info.status, "off");
+        assert_eq!(a.capture.info.registry_stats, [5000; 4]);
+        assert!(a.pending.is_empty() && a.deadlines.is_empty());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn missing_end_marker_is_not_reported_as_success() {
+        let db = Store::memory().unwrap();
+        let mut a = Audit::new(&db).unwrap();
+        a.capture = super::super::win::Capture::queued(vec![]);
+        assert_eq!(a.finish_capture(&db), Err("captureIncomplete".into()));
+    }
+    #[test]
+    fn storage_failure_preserves_pending_until_retry() {
+        let db = Store::memory().unwrap();
+        let mut a = Audit::new(&db).unwrap();
+        for i in 0..265 {
+            let mut p = proof(Path::new(&format!(r"REL\Software\Trial-{i}")), 1000 + i);
+            p.origin = Origin::KernelKey;
+            p.registry_event = Some(i);
+            a.receive(p);
+        }
+        db.conn.execute_batch("PRAGMA query_only=ON").unwrap();
+        assert_eq!(a.flush_pending(&db), Err("pendingStorage".into()));
+        assert_eq!(a.pending.len(), 265);
+        assert_eq!(a.deadlines.len(), 265);
+        assert_eq!(a.count, 0);
+        db.conn.execute_batch("PRAGMA query_only=OFF").unwrap();
+        a.flush_pending(&db).unwrap();
+        a.flush_pending(&db).unwrap();
+        assert_eq!(a.count, 265);
+        assert!(a.warning.is_none() && a.pending.is_empty());
+    }
+    #[test]
+    fn statement_counts_only_revalidated_files_and_protects_shared_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("tool.exe");
+        std::fs::write(&global, b"verified tool").unwrap();
+        let mut db = Store::memory().unwrap();
+        let mut a = Audit::new(&db).unwrap();
+        let mut p = proof(&global, guard::inspect(&global).unwrap().created);
+        let alpha = tmp.path().join("A").display().to_string();
+        let beta = tmp.path().join("B").display().to_string();
+        p.project = Some(alpha.clone());
+        p.context = super::super::sessions::Attribution::verified(
+            "session-aaaa-0001",
+            &alpha,
+            vec![alpha.clone()],
+        );
+        assert!(a.store_one(&db, p.clone(), Basis::Session).unwrap());
+        p.project = Some(beta.clone());
+        p.context = super::super::sessions::Attribution::verified(
+            "session-bbbb-0002",
+            &beta,
+            vec![beta.clone()],
+        );
+        assert!(!a.store_one(&db, p.clone(), Basis::Session).unwrap());
+        let summary = a.accounts(&db, i64::MAX).unwrap();
+        let rows = summary["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["project"], alpha);
+        assert_eq!(rows[0]["outside"], true);
+        assert_eq!(rows[0]["shared"], true);
+        assert_eq!(rows[0]["blocked"], true);
+        assert_eq!(
+            a.rows(&mut db).unwrap()["items"][0]["uses"][0]["project"],
+            beta
+        );
+        assert!(a.decide(&mut db, vec![1], Decision::Hold).is_err());
+        assert!(
+            a.page_for(&db, i64::MAX, Some(Some(beta))).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            a.page_for(&db, i64::MAX, Some(Some(alpha))).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::write(global, b"edited by user").unwrap();
+        assert!(
+            a.accounts(&db, i64::MAX).unwrap()["rows"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
+    fn execution_alone_cannot_create_a_bill_or_cleanup_right() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("private-app.exe");
+        std::fs::write(&path, "user").unwrap();
+        let db = Store::memory().unwrap();
+        let mut a = Audit::new(&db).unwrap();
+        let mut p = proof(&path, guard::inspect(&path).unwrap().created);
+        p.origin = Origin::KernelExecution;
+        a.ingest(&db, p.clone());
+        a.flush_pending(&db).unwrap();
+        assert!(!a.store_one(&db, p, Basis::Unknown).unwrap());
+        assert_eq!(a.count, 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "user");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn relocation_invalidates_stale_actions_and_requires_review() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("original.txt");
+        let dst = d.path().join("new.txt");
+        std::fs::write(&src, "verified").unwrap();
+        let mut db = Store::memory().unwrap();
+        let mut a = Audit::new(&db).unwrap();
+        a.store_one(
+            &db,
+            proof(&src, guard::inspect(&src).unwrap().created),
+            Basis::Unknown,
+        )
+        .unwrap();
+        std::fs::rename(&src, &dst).unwrap();
+        std::fs::write(&src, "unrelated replacement").unwrap();
+        assert_eq!(a.find_moves(&db, i64::MAX).unwrap()["moved"], 1);
+        let page = a.rows(&mut db).unwrap();
+        let r = &page["items"][0];
+        let id = r["id"].as_i64().unwrap();
+        assert_ne!(id, 1);
+        assert_eq!(r["movedFrom"], src.to_str().unwrap());
+        assert_eq!(r["path"], dst.to_str().unwrap());
+        assert_eq!(r["protected"], true);
+        assert!(a.decide(&mut db, vec![1], Decision::Hold).is_err());
+        assert!(a.decide(&mut db, vec![id], Decision::Hold).is_err());
+        a.decide(&mut db, vec![id], Decision::AcknowledgeMove)
+            .unwrap();
+        a.decide(&mut db, vec![id], Decision::Hold).unwrap();
+        assert!(!dst.exists());
+        assert_eq!(
+            std::fs::read_to_string(&src).unwrap(),
+            "unrelated replacement"
+        );
+        a.decide(&mut db, vec![id], Decision::Restore).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "verified");
+    }
+    #[test]
+    fn changed_held_items_keep_read_only_recovery_details() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("held.txt");
+        std::fs::write(&path, "original").unwrap();
+        let mut db = Store::memory().unwrap();
+        let mut a = Audit::new(&db).unwrap();
+        a.store_one(
+            &db,
+            proof(&path, guard::inspect(&path).unwrap().created),
+            Basis::Unknown,
+        )
+        .unwrap();
+        a.decide(&mut db, vec![1], Decision::Hold).unwrap();
+        let held = PathBuf::from(
+            a.rows(&mut db).unwrap()["items"][0]["location"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(
+            a.recovery(&db, i64::MAX).unwrap()["issues"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::write(&held, "modified test").unwrap();
+        assert!(
+            a.rows(&mut db).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let issues = a.recovery(&db, i64::MAX).unwrap();
+        assert_eq!(issues["issues"][0]["reason"], "changed");
+        assert_eq!(issues["issues"][0]["held"], held.to_str().unwrap());
+        assert!(a.decide(&mut db, vec![1], Decision::Purge).is_err());
+        assert_eq!(std::fs::read_to_string(&held).unwrap(), "modified test");
+        std::fs::remove_file(&held).unwrap();
+        assert_eq!(
+            a.recovery(&db, i64::MAX).unwrap()["issues"][0]["reason"],
+            "missing"
+        );
+    }
+    #[test]
+    fn recreation_keeps_both_identities_and_restore_cannot_overwrite() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("demo.py");
+        let mut db = Store::memory().unwrap();
+        let mut a = Audit::new(&db).unwrap();
+        for (n, text) in ["first", "second"].iter().enumerate() {
+            std::fs::write(&path, text).unwrap();
+            a.store_one(
+                &db,
+                proof(&path, guard::inspect(&path).unwrap().created),
+                Basis::Unknown,
+            )
+            .unwrap();
+            if n == 0 {
+                a.decide(&mut db, vec![1], Decision::Hold).unwrap();
+            }
+        }
+        assert_eq!(a.count, 2);
+        assert_eq!(
+            a.rows(&mut db).unwrap()["items"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            a.recovery(&db, i64::MAX).unwrap()["issues"][0]["reason"],
+            "occupied"
+        );
+        assert!(a.decide(&mut db, vec![1], Decision::Restore).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        a.decide(&mut db, vec![2], Decision::Hold).unwrap();
+        a.decide(&mut db, vec![1], Decision::Restore).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        assert_eq!(
+            a.rows(&mut db).unwrap()["items"].as_array().unwrap().len(),
+            2
+        );
+    }
+    #[test]
+    fn burst_is_drained_in_bounded_creation_order_without_duplicates() {
+        let db = Store::memory().unwrap();
+        let mut audit = Audit::new(&db).unwrap();
+        let start = Instant::now();
+        for i in 1..=3000 {
+            let mut p = proof(Path::new(&format!(r"REL\Software\Demo-{i}")), 1000 + i);
+            p.origin = Origin::KernelKey;
+            p.registry_event = Some(i);
+            audit.receive(p.clone());
+            audit.receive(p);
+        }
+        assert_eq!(audit.pending.len(), 3000);
+        assert_eq!(audit.deadlines.len(), audit.pending.len());
+        assert!(audit.take_ready(start).is_empty());
+        let due = Instant::now() + Duration::from_secs(2);
+        let mut seen = HashSet::new();
+        for _ in 0..25 {
+            let batch = audit.take_ready(due);
+            assert_eq!(batch.len(), 120);
+            for (p, _) in batch {
+                assert!(seen.insert(p.registry_event.unwrap()));
+            }
+        }
+        assert_eq!(seen.len(), 3000);
+        assert!(audit.deadlines.is_empty() && audit.pending.is_empty());
+    }
+    #[test]
+    fn subsequent_value_only_reschedules_its_own_deadline() {
+        let db = Store::memory().unwrap();
+        let mut audit = Audit::new(&db).unwrap();
+        let mut p = proof(Path::new(r"REL\Software\Check"), 1000);
+        p.origin = Origin::KernelKey;
+        p.registry_event = Some(101);
+        audit.receive(p.clone());
+        let first = audit.deadlines.first().unwrap().0;
+        std::thread::sleep(Duration::from_millis(4));
+        p.origin = Origin::KernelValue;
+        for _ in 0..100 {
+            audit.receive(p.clone())
+        }
+        assert_eq!(audit.deadlines.len(), 1);
+        assert!(
+            audit
+                .take_ready(first + Duration::from_millis(1800))
+                .is_empty()
+        );
+        assert_eq!(
+            audit
+                .take_ready(Instant::now() + Duration::from_secs(2))
+                .len(),
+            1
+        );
+        p.registry_event = Some(102);
+        p.origin = Origin::KernelKey;
+        audit.receive(p);
+        audit.flush_pending(&db).unwrap();
+        assert!(audit.pending.is_empty() && audit.deadlines.is_empty());
     }
     #[test]
     fn simultaneous_relative_keys_only_accept_own_values() {

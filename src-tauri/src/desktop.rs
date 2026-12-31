@@ -23,6 +23,8 @@ type Shared = Arc<Mutex<Engine>>;
 struct Wake(thread::Thread);
 #[derive(Default)]
 struct Dormant(AtomicBool);
+#[derive(Default)]
+struct Closing(AtomicBool);
 
 #[cfg(windows)]
 fn renderer_budget(app: &AppHandle, minimized: bool) {
@@ -82,6 +84,10 @@ async fn dispatch(app: AppHandle, state: State<'_, Shared>, request: Request) ->
     if matches!(
         request,
         Request::Artifacts
+            | Request::Accounts { .. }
+            | Request::ProjectFiles { .. }
+            | Request::FindMoves { .. }
+            | Request::Recovery { .. }
             | Request::EarlierArtifacts { .. }
             | Request::Capture { .. }
             | Request::Decide { .. }
@@ -92,7 +98,10 @@ async fn dispatch(app: AppHandle, state: State<'_, Shared>, request: Request) ->
             .map_err(|_| "internal".to_string())?;
     }
     let shared = state.inner().clone();
-    let needs_wake = !matches!(request, Request::Snapshot | Request::Artifacts);
+    let needs_wake = !matches!(
+        request,
+        Request::Snapshot | Request::Poll { .. } | Request::Artifacts
+    );
     tauri::async_runtime::spawn_blocking(move || {
         let result = shared
             .lock()
@@ -105,6 +114,32 @@ async fn dispatch(app: AppHandle, state: State<'_, Shared>, request: Request) ->
     })
     .await
     .map_err(|_| "internal".to_string())?
+}
+
+#[tauri::command]
+fn compact_view(app: AppHandle) {
+    if !cfg!(windows) {
+        return;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(view) = handle.get_webview_window("main") else {
+            return;
+        };
+        // A restore can win a race with the delayed UI request. Never destroy
+        // a foreground window, or a view without a functioning tray.
+        if !view.is_minimized().unwrap_or(false) {
+            return;
+        }
+        let allowed = handle.try_state::<Shared>().is_some_and(|s| {
+            s.lock().is_ok_and(|e| {
+                e.background && e.compact_tray && e.monitor.platform.tray && !e.is_busy()
+            })
+        });
+        if allowed && view.is_minimized().unwrap_or(false) {
+            let _ = view.destroy();
+        }
+    });
 }
 
 #[tauri::command]
@@ -262,6 +297,55 @@ async fn reveal_folder(id: i64, app: AppHandle) -> DyResult<()> {
 }
 
 #[tauri::command]
+async fn check_version() -> DyResult<crate::updates::Release> {
+    tauri::async_runtime::spawn_blocking(crate::updates::latest)
+        .await
+        .map_err(|_| "internal".to_string())?
+}
+
+#[tauri::command]
+fn release_page() -> DyResult<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::{
+            Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+            core::w,
+        };
+        // SAFETY: the endpoint is compiled into DeskYield and has no path,
+        // tag, browser argument or protocol supplied by the renderer or API.
+        let ok = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                w!("open"),
+                w!("https://github.com/a2328275243/DeskYield/releases"),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if ok as isize <= 32 {
+            return Err("updateUnavailable".into());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let launcher = if cfg!(target_os = "macos") {
+            "/usr/bin/open"
+        } else {
+            "/usr/bin/xdg-open"
+        };
+        if !std::process::Command::new(launcher)
+            .arg("https://github.com/a2328275243/DeskYield/releases")
+            .status()
+            .is_ok_and(|r| r.success())
+        {
+            return Err("updateUnavailable".into());
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn installed_apps() -> DyResult<()> {
     #[cfg(windows)]
     {
@@ -289,15 +373,51 @@ fn installed_apps() -> DyResult<()> {
 }
 
 fn finish(app: &AppHandle) {
-    if let Some(shared) = app.try_state::<Shared>()
-        && let Ok(mut e) = shared.lock()
-    {
-        let _ = e.handle(Request::CancelBenchmark);
-        e.release_external();
-        let _ = e.flush();
-        e.audit.finish();
+    if app.state::<Closing>().0.swap(true, Ordering::AcqRel) {
+        return;
     }
-    app.exit(0);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let shared = app.state::<Shared>().inner().clone();
+        let (prepared, zh) = match shared.lock() {
+            Ok(mut e) => (e.prepare_exit(), e.settings.language == Language::Zh),
+            Err(_) => (Err("internal".into()), true),
+        };
+        let result = prepared.and_then(|_| app.state::<crate::evidence::Service>().shutdown());
+        if result.is_ok() {
+            app.exit(0);
+            return;
+        }
+        let (message, yes, no) = if zh {
+            (
+                "部分限制或记录未能确认恢复或保存。强制退出可能丢失尚未写入的记录。是否仍要退出？",
+                "仍然退出",
+                "返回检查",
+            )
+        } else {
+            (
+                "Some limits or records could not be confirmed. Quitting now may lose unsaved receipts. Quit anyway?",
+                "Quit anyway",
+                "Check again",
+            )
+        };
+        let exit = app
+            .dialog()
+            .message(message)
+            .title("DeskYield")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(yes.into(), no.into()))
+            .blocking_show();
+        if exit {
+            app.exit(0);
+        } else {
+            if let Ok(mut e) = shared.lock() {
+                e.resume_after_exit_failure();
+            }
+            app.state::<Closing>().0.store(false, Ordering::Release);
+            show(&app);
+        }
+    });
 }
 
 #[tauri::command]
@@ -348,9 +468,16 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "打开 DeskYield · Open", true, None::<&str>)?;
     let pause = MenuItem::with_id(app, "pause", "关闭守护 · Guard off", true, None::<&str>)?;
     let resume = MenuItem::with_id(app, "resume", "开启守护 · Guard on", true, None::<&str>)?;
+    let reset = MenuItem::with_id(
+        app,
+        "reset",
+        "解除全部限制 · Release all limits",
+        true,
+        None::<&str>,
+    )?;
     let exit = MenuItem::with_id(app, "exit", "退出 · Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open, &pause, &resume, &sep, &exit])?;
+    let menu = Menu::with_items(app, &[&open, &pause, &resume, &reset, &sep, &exit])?;
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
     TrayIconBuilder::with_id("desk")
         .menu(&menu)
@@ -360,13 +487,24 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show(app),
             "exit" => quit_app(app.clone()),
-            "pause" | "resume" => {
+            "pause" | "resume" | "reset" => {
                 if let Some(s) = app.try_state::<Shared>()
                     && let Ok(mut e) = s.lock()
                 {
-                    let _ = e.handle(Request::Guardian {
-                        enabled: event.id.as_ref() == "resume",
-                    });
+                    let request = match event.id.as_ref() {
+                        "reset" => Request::ReleaseAll,
+                        _ => Request::Guardian {
+                            enabled: event.id.as_ref() == "resume",
+                        },
+                    };
+                    let failed = e.handle(request).is_err();
+                    drop(e);
+                    if failed {
+                        show(app)
+                    }
+                    if let Some(worker) = app.try_state::<Wake>() {
+                        worker.0.unpark();
+                    }
                 }
             }
             _ => {}
@@ -385,6 +523,24 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
         })
         .build(app)?;
     Ok(())
+}
+
+// No extra timer, IPC or WebView. Only anonymous totals leave the controller.
+#[cfg(windows)]
+fn tray_summary(engine: &Engine) -> String {
+    let r = &engine.monitor.reading;
+    let (guard, agents, available) = match (engine.settings.language, engine.settings.guardian) {
+        (Language::Zh, on) => (if on { "守护中" } else { "监控中" }, "智能体", "可用内存"),
+        (Language::En, on) => (
+            if on { "Guard on" } else { "Monitoring" },
+            "Agents",
+            "RAM free",
+        ),
+    };
+    format!(
+        "DeskYield · {guard}\n{agents}  CPU {:.1}% · {} MiB\n{available}  {} MiB",
+        r.agent_cpu, r.agent_mib, r.available_mib
+    )
 }
 
 pub fn run() {
@@ -418,20 +574,58 @@ pub fn run() {
                     .clone(),
             );
             app.manage(Dormant(AtomicBool::new(hidden)));
+            app.manage(Closing::default());
             if let Ok(mut engine) = state.lock() {
                 engine.background(hidden);
             }
             let weak = Arc::downgrade(&state);
+            #[cfg(windows)]
+            let icon = app.tray_by_id("desk");
             let thread = thread::Builder::new()
                 .name("dy-scheduler".into())
                 .spawn(move || {
+                    #[cfg(windows)]
+                    let mut last_tip = None;
+                    #[cfg(windows)]
+                    let queued = Arc::new(AtomicBool::new(false));
                     loop {
                         let Some(shared) = weak.upgrade() else { break };
                         let Ok(mut engine) = shared.lock() else { break };
                         engine.tick();
                         let delay = engine.next_wake();
+                        #[cfg(windows)]
+                        let pending = icon.as_ref().and_then(|tray| {
+                            let key = (
+                                engine.monitor.reading.at,
+                                engine.settings.guardian,
+                                engine.settings.language,
+                            );
+                            if !engine.monitor.ready
+                                || last_tip == Some(key)
+                                || queued.swap(true, Ordering::AcqRel)
+                            {
+                                return None;
+                            }
+                            last_tip = Some(key);
+                            Some((tray.clone(), tray_summary(&engine)))
+                        });
                         drop(engine);
                         drop(shared);
+                        #[cfg(windows)]
+                        if let Some((tray, tip)) = pending {
+                            let flag = queued.clone();
+                            let app = tray.app_handle().clone();
+                            // Never wait on a busy window from the resource controller.
+                            if app
+                                .run_on_main_thread(move || {
+                                    let _ = tray.set_tooltip(Some(tip));
+                                    flag.store(false, Ordering::Release);
+                                })
+                                .is_err()
+                            {
+                                queued.store(false, Ordering::Release)
+                            }
+                        }
                         thread::park_timeout(delay);
                     }
                 })?;
@@ -473,6 +667,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             dispatch,
+            check_version,
+            release_page,
+            compact_view,
             save_history,
             preview_budget,
             apply_budget,

@@ -3,11 +3,14 @@ import { Play, Square, Activity, ChartNoAxesColumn, Info } from 'lucide-react'
 import type { PageProps } from './types'
 import { Range, Empty, Message } from './ui'
 import { describe, pct } from './domain'
+import { Frames } from './Frames'
+import { RenderTrial } from './RenderTrial'
 
 export function Benchmark({ data, t, change }: PageProps) {
   const b = data.benchmark
   const [cpu, setCpu] = useState(Math.max(1, Math.min(8, Math.floor(180 / data.platform.cores))))
   const [sending, setSending] = useState(false)
+  const [render, setRender] = useState(false)
   const busy = b.active
   const result = b.last
   const begin = async () => {
@@ -97,7 +100,16 @@ export function Benchmark({ data, t, change }: PageProps) {
             <strong>{cpu}%</strong>
           </div>
         )}
-        {busy && !b.active && <p className="help">{describe('busy', t)}</p>}
+        <label className="inline render-option">
+          <input
+            type="checkbox"
+            checked={render}
+            disabled={busy || sending}
+            onChange={(e) => setRender(e.target.checked)}
+          />
+          {t('同时测试前台渲染', 'Measure foreground rendering')}
+        </label>
+        {render && <RenderTrial t={t} active={b.active} result={result} background={data.background} />}
         {b.error && <Message error>{describe(b.error, t)}</Message>}
       </div>
       <div className="section-head">
@@ -171,6 +183,7 @@ export function Benchmark({ data, t, change }: PageProps) {
           )}
         </span>
       </div>
+      <Frames t={t} />
     </>
   )
 }

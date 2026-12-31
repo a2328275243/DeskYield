@@ -23,6 +23,10 @@ const TIMEOUT_MS: u64 = 30_000;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResultRow {
+    #[serde(default)]
+    pub started_at: u64,
+    #[serde(default)]
+    pub ended_at: u64,
     pub cpu: f64,
     pub workers: usize,
     pub ops_per_sec: f64,
@@ -232,6 +236,7 @@ pub fn run_probe() {
         .unwrap_or(1);
     let workers = cores.clamp(1, 4);
     let start_cpu = cpu_time();
+    let started_at = now_ms();
     let start = Instant::now();
     let deadline = start + Duration::from_millis(WINDOW_MS);
     let count = thread::scope(|s| {
@@ -260,6 +265,8 @@ pub fn run_probe() {
     let cpu =
         ((cpu_time() - start_cpu) * 100.0 / elapsed.as_secs_f64() / cores as f64).clamp(0., 100.);
     let metrics = ResultRow {
+        started_at,
+        ended_at: now_ms(),
         workers,
         cpu,
         ops_per_sec: count as f64 / elapsed.as_secs_f64(),

@@ -64,7 +64,13 @@ export interface Reading {
   commitLimitMib: number | null
 }
 export interface Proc {
-  control?: { birth: string; limit: number | null; residentCapMib: number | null } | null
+  control?: {
+    birth: string
+    limit: number | null
+    residentCapMib: number | null
+    systemResidentMib?: number | null
+    softRecovery?: number
+  } | null
   pid: number
   parent: number | null
   name: string
@@ -74,10 +80,16 @@ export interface Proc {
   elapsed: number
   cpu: number
   memoryMib: number
+  privateMib?: number
   ports: string[]
   alerts: string[]
 }
 export interface Directive {
+  role: string
+  preferred: boolean
+  waitedSecs: number
+  cooldownSecs: number
+  guardGroup: number | null
   pid: number
   state: 'watch' | 'normal' | 'protected' | 'yield' | 'manual' | 'cooldown' | 'denied'
   reason: string
@@ -89,6 +101,9 @@ export interface Directive {
   error: string | null
 }
 export interface Plan {
+  groups: number
+  effectiveSlots: number
+  commitReserveMib: number
   pressure: 'normal' | 'approaching' | 'tight' | 'critical'
   reason: string
   reserveMib: number
@@ -100,9 +115,14 @@ export interface Plan {
     availableMib: number | null
     secondsToReserve: number | null
     rateMibS: number | null
+    commitRateMibS: number | null
+    commitSecondsToReserve: number | null
+    stability: 'steady' | 'short' | 'noisy' | 'collecting' | ''
   }
 }
 export interface ResultRow {
+  startedAt: number
+  endedAt: number
   cpu: number
   workers: number
   opsPerSec: number
@@ -125,10 +145,14 @@ export interface Cost {
 }
 export interface Snapshot {
   background: boolean
+  compactTray: boolean
+  historyEpoch: number
+  historyAnchor: number | null
+  historyStart: number | null
   overhead: null | { current: Cost; lastTray: Cost | null }
   audit: {
     live: {
-      status: 'off' | 'starting' | 'on' | 'error'
+      status: 'off' | 'starting' | 'on' | 'stopping' | 'error'
       files: boolean
       registry: boolean
       dropped: number
@@ -136,6 +160,7 @@ export interface Snapshot {
       usage?: Cost | null
     }
     count: number
+    skipped: number
     pending: number
     revision: number
     warning: string | null
@@ -164,6 +189,8 @@ export interface Snapshot {
 }
 
 export type Request =
+  | { type: 'poll'; after: number; epoch: number }
+  | { type: 'compactTray'; enabled: boolean }
   | { type: 'guardian'; enabled: boolean }
   | { type: 'releaseAll' }
   | { type: 'endSelected'; targets: { pid: number; birth: string }[] }
@@ -174,9 +201,13 @@ export type Request =
       operation:
         | { action: 'limit'; cpu: number }
         | { action: 'resident'; mib: number }
+        | { action: 'restoreSoft'; change: number }
         | { action: 'stop' | 'release' | 'releaseResident' }
     }
   | { type: 'artifacts' }
+  | { type: 'projectFiles'; project: string | null; before?: number }
+  | { type: 'accounts' | 'findMoves'; before?: number }
+  | { type: 'recovery'; before?: number }
   | { type: 'earlierArtifacts'; before: number }
   | { type: 'capture'; enabled: boolean }
   | { type: 'decide'; ids: number[]; action: Decision }
@@ -188,8 +219,12 @@ export type Request =
   | { type: 'startBenchmark'; cpu: number }
 
 export type Change = (request: Request, success?: string) => Promise<boolean>
-export type Decision = 'keep' | 'reopen' | 'hold' | 'restore' | 'purge' | 'forget'
+export type Decision = 'keep' | 'reopen' | 'hold' | 'restore' | 'purge' | 'forget' | 'acknowledgeMove'
 export interface Artifact {
+  shared: boolean
+  uses: { project: string; agent: string; at: number; source: string; session: string }[]
+  needsReview: boolean
+  movedFrom: string | null
   manifest?: { id: number; members: number }
   id: number
   path: string

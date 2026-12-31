@@ -2,6 +2,7 @@
 //! uses KILL_ON_JOB_CLOSE. A rate change does not turn an external process into
 //! a managed task, nor give emergency stop permission to kill it.
 mod pacing;
+pub(crate) mod recovery;
 use super::{check, rate_confirmed, raw, set_rate};
 use crate::model::{DyResult, ExternalAction, ExternalIdentity, ProcessRow};
 use std::{
@@ -188,7 +189,9 @@ pub fn mark_controllable(rows: &mut [ProcessRow], recognized: &HashSet<u32>) {
         if !recognized.contains(&node) {
             continue;
         }
-        let Some((file, born)) = crate::evidence::win::process(p.pid) else {
+        let Some((file, born, system_resident_mib)) =
+            crate::evidence::win::query_process(p.pid, pacing::observed_cap)
+        else {
             continue;
         };
         if protected(&file)
@@ -206,6 +209,8 @@ pub fn mark_controllable(rows: &mut [ProcessRow], recognized: &HashSet<u32>) {
             birth: born.to_string(),
             limit: None,
             resident_cap_mib: None,
+            system_resident_mib,
+            soft_recovery: None,
         });
     }
 }
@@ -214,6 +219,7 @@ struct Lease {
     leader: OwnedHandle,
     job: OwnedHandle,
     rate: Option<u8>,
+    rescue: Option<recovery::Ticket>,
 }
 
 impl Lease {
@@ -226,12 +232,15 @@ impl Lease {
             }
             OwnedHandle::from_raw_handle(h.cast())
         };
+        let mut rescue = recovery::Ticket::arm(&job, recovery::Undo::Cpu)?;
         set_rate(&job, u32::from(cpu) * 100).map_err(api)?;
+        rescue.retry_on_drop();
         unsafe { check(AssignProcessToJobObject(raw(&job), raw(&leader))).map_err(api)? };
         let mut lease = Self {
             leader,
             job,
             rate: Some(cpu),
+            rescue: Some(rescue),
         };
         if !lease.confirmed(cpu) {
             let _ = lease.release();
@@ -243,6 +252,11 @@ impl Lease {
         rate_confirmed(&self.job, Some(u32::from(rate) * 100))
     }
     fn update(&mut self, cpu: u8) -> DyResult<()> {
+        if self.rescue.as_ref().is_none_or(|r| !r.healthy()) {
+            let mut rescue = recovery::Ticket::arm(&self.job, recovery::Undo::Cpu)?;
+            rescue.retry_on_drop();
+            self.rescue = Some(rescue);
+        }
         set_rate(&self.job, u32::from(cpu) * 100).map_err(api)?;
         if !self.confirmed(cpu) {
             let _ = self.release();
@@ -252,29 +266,36 @@ impl Lease {
         Ok(())
     }
     fn release(&mut self) -> DyResult<()> {
-        let info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
-        // SAFETY: zero control flags disable CPU rate control. Windows does
-        // not remove job membership from a process until it exits.
-        let result = unsafe {
-            SetInformationJobObject(
-                raw(&self.job),
-                JobObjectCpuRateControlInformation,
-                (&info as *const JOBOBJECT_CPU_RATE_CONTROL_INFORMATION).cast(),
-                size_of_val(&info) as u32,
-            )
-        };
-        if result == 0 || !rate_confirmed(&self.job, None) {
-            set_rate(&self.job, 10_000).map_err(api)?;
-            if !rate_confirmed(&self.job, None) {
-                return Err("externalUnverified".into());
-            }
-        }
+        reset_job(&self.job)?;
         self.rate = None;
+        if let Some(mut t) = self.rescue.take() {
+            t.disarm();
+        }
         Ok(())
     }
     fn alive(&self) -> bool {
         unsafe { WaitForSingleObject(raw(&self.leader), 0) == WAIT_TIMEOUT }
     }
+}
+fn reset_job(job: &OwnedHandle) -> DyResult<()> {
+    let info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+    // SAFETY: no CPU control flags. Membership in an existing Windows job
+    // can persist until the process exits, even after the limit is removed.
+    let result = unsafe {
+        SetInformationJobObject(
+            raw(job),
+            JobObjectCpuRateControlInformation,
+            (&info as *const JOBOBJECT_CPU_RATE_CONTROL_INFORMATION).cast(),
+            size_of_val(&info) as u32,
+        )
+    };
+    if result == 0 || !rate_confirmed(job, None) {
+        set_rate(job, 10_000).map_err(api)?;
+        if !rate_confirmed(job, None) {
+            return Err("externalUnverified".into());
+        }
+    }
+    Ok(())
 }
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -293,6 +314,11 @@ pub struct ExternalManager {
 impl ExternalManager {
     pub fn refresh(&mut self, rows: &mut [ProcessRow]) {
         self.leases.retain(|_, v| v.alive());
+        for lease in self.leases.values_mut() {
+            if lease.rescue.as_ref().is_some_and(|r| !r.healthy()) {
+                let _ = lease.release();
+            }
+        }
         for row in rows {
             if let Some(ctrl) = &mut row.control
                 && let Ok(b) = ctrl.birth.parse::<u64>()
@@ -314,7 +340,10 @@ impl ExternalManager {
         err.map_or(Ok(()), Err)
     }
     pub fn adjusting(&self) -> bool {
-        self.pacing.engaged()
+        self.pacing.engaged() || self.leases.values().any(|l| l.rate.is_some())
+    }
+    pub fn release_automatic(&mut self) -> DyResult<()> {
+        self.pacing.release_automatic()
     }
     pub fn govern(&mut self, rows: &mut [ProcessRow], plan: &mut crate::policy::Plan) {
         self.refresh(rows);
@@ -388,10 +417,20 @@ impl ExternalManager {
             ExternalAction::Resident { mib } => {
                 self.pacing.manual(key, mib)?;
                 c.resident_cap_mib = Some(mib);
+                c.system_resident_mib = Some(mib as f64);
             }
             ExternalAction::ReleaseResident => {
                 self.pacing.release(key)?;
                 c.resident_cap_mib = None;
+                c.system_resident_mib = pacing::current_cap(key);
+            }
+            ExternalAction::RestoreSoft { change } => {
+                if c.soft_recovery != Some(change) {
+                    return Err("quotaChanged".into());
+                }
+                self.pacing.restore_soft(key, change)?;
+                c.system_resident_mib = Some(0.);
+                c.soft_recovery = None;
             }
             ExternalAction::Limit { cpu } => {
                 if !(1..=99).contains(&cpu) {
@@ -403,8 +442,13 @@ impl ExternalManager {
                     }
                     lease.update(cpu)?;
                 } else {
-                    let h = validated(pid, started, PROCESS_SET_QUOTA | PROCESS_TERMINATE)?;
-                    self.leases.insert(key, Lease::new(h, cpu)?);
+                    let h = validated(
+                        pid,
+                        started,
+                        PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION,
+                    )?;
+                    self.leases
+                        .insert(key, self.pacing.attach_cpu(key, h, cpu)?);
                 }
                 c.limit = Some(cpu);
             }
@@ -483,6 +527,99 @@ mod tests {
         (counter() - start) as f64 / 100_000. / now.elapsed().as_secs_f64() / f64::from(cores)
     }
     #[test]
+    fn priority_slots_rotate_across_real_workers_without_suspending_them() {
+        use crate::model::{Mode, Reading, Settings};
+        use crate::policy::Controller;
+        use std::{collections::VecDeque, io::Write, os::windows::io::AsRawHandle};
+        let exe = std::env::current_exe().unwrap();
+        let mut children = Vec::new();
+        let mut rows = Vec::new();
+        // Real process handles and priorities. Synthetic measurements and
+        // parent groups keep the test independent of any installed AI client.
+        for group in [1, 1, 1, 1, 2, 2, 3, 3] {
+            let child = Command::new(&exe)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "monitor::tests::temporary_runtime_fixture",
+                ])
+                .creation_flags(CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS)
+                .env("DY_TEMPORARY_CHILD", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let h = child.as_raw_handle().cast();
+            let stamp = birth(h).unwrap();
+            let pid = child.id();
+            rows.push(ProcessRow {
+                pid,
+                parent: Some(u32::MAX - group),
+                agent: None,
+                name: exe.file_name().unwrap().to_string_lossy().into_owned(),
+                worker: true,
+                started: stamp / 10_000_000 - 11_644_473_600,
+                elapsed: 1,
+                cpu: 1.,
+                memory_mib: 20.,
+                private_mib: None,
+                ports: vec![],
+                alerts: vec![],
+                control: None,
+            });
+            children.push(child);
+        }
+        let recognized = rows.iter().map(|p| p.pid).collect();
+        mark_controllable(&mut rows, &recognized);
+        let mut config = Settings {
+            guardian: true,
+            ..Default::default()
+        };
+        config.work.slots = 2;
+        let mut policy = Controller::default();
+        let mut manager = ExternalManager::default();
+        let mut served = HashSet::new();
+        for at in [1_000, 31_000, 61_000] {
+            let r = Reading {
+                at,
+                total_mib: 16_384,
+                available_mib: 8000,
+                commit_free_mib: Some(8000),
+                commit_limit_mib: Some(24000),
+                ..Default::default()
+            };
+            let mut plan = policy.plan(&VecDeque::from([r]), &rows, &config, Mode::Work, None);
+            manager.govern(&mut rows, &mut plan);
+            assert_eq!((plan.workers, plan.groups, plan.promoted), (8, 3, 2));
+            let mut selected = HashSet::new();
+            for (d, child) in plan.entries.iter().zip(&children) {
+                assert_eq!(d.pid, child.id());
+                assert!(d.error.is_none(), "{d:?}");
+                let actual = unsafe { GetPriorityClass(child.as_raw_handle().cast()) };
+                if d.preferred {
+                    assert_eq!(actual, NORMAL_PRIORITY_CLASS);
+                    let group = d.guard_group.unwrap();
+                    selected.insert(group);
+                    served.insert(group);
+                } else {
+                    assert_eq!(actual, BELOW_NORMAL_PRIORITY_CLASS);
+                }
+            }
+            assert_eq!(selected.len(), 2);
+        }
+        assert_eq!(served.len(), 3);
+        // Workers including the ones that yielded must still accept input.
+        for child in &mut children {
+            writeln!(child.stdin.as_mut().unwrap(), "finish").unwrap();
+            assert_eq!(
+                unsafe { WaitForSingleObject(child.as_raw_handle().cast(), 5000) },
+                WAIT_OBJECT_0
+            );
+            assert!(child.wait().unwrap().success());
+        }
+        manager.clear().unwrap();
+    }
+    #[test]
     fn batch_rejects_stale_or_duplicate_selection_before_stopping_any_child() {
         use crate::model::Selected;
         use std::os::windows::io::AsRawHandle;
@@ -515,6 +652,7 @@ mod tests {
                 elapsed: 0,
                 cpu: 0.,
                 memory_mib: 0.,
+                private_mib: None,
                 ports: vec![],
                 alerts: vec![],
                 control: None,
@@ -576,6 +714,7 @@ mod tests {
             elapsed: 0,
             cpu: 0.,
             memory_mib: 0.,
+            private_mib: None,
             ports: vec![],
             alerts: vec![],
             control: None,
@@ -603,12 +742,14 @@ mod tests {
             .apply(&mut rows, pid, &id, ExternalAction::Limit { cpu: 3 })
             .unwrap();
         assert!(manager.leases[&(pid, stamp)].confirmed(3));
+        assert!(manager.adjusting());
         let capped = load(h, 2500);
         manager
             .apply(&mut rows, pid, &id, ExternalAction::Release)
             .unwrap();
         let released = load(h, 1400);
         assert!(rate_confirmed(&manager.leases[&(pid, stamp)].job, None));
+        assert!(!manager.adjusting());
         println!(
             "Two-thread fixture CPU: before {baseline:.2}%, cap 3% measured {capped:.2}%, released {released:.2}%"
         );

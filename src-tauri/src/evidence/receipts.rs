@@ -29,15 +29,8 @@ fn verified(root: &Path, path: &str, content: &str, when: u64, origin: Origin) -
     if !file.is_absolute() || !root.is_absolute() {
         return None;
     }
-    let info = guard::inspect(&file).ok()?;
-    if info.length > 4 * 1024 * 1024 || info.created == 0 || info.created.abs_diff(when) > 30_000 {
-        return None;
-    }
-    let text = guard::checked_text(&file, &info, 4 * 1024 * 1024)?;
-    if canonical_text(&text) != canonical_text(content) {
-        return None;
-    }
-    if guard::inspect(&file).ok()? != info {
+    let (info, text) = guard::receipt_text(&file, when, 4 * 1024 * 1024)?;
+    if text != content && canonical_text(&text) != canonical_text(content) {
         return None;
     }
     let (agent, chain) = match origin {

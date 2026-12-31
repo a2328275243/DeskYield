@@ -79,6 +79,13 @@ fn main() {
     let before = Instant::now();
     engine.handle(Request::ReleaseAll).unwrap();
     let stop_ms = before.elapsed().as_secs_f64() * 1000.;
+    let began = Instant::now();
+    let _ = engine
+        .audit
+        .handle(Request::Recovery { before: None })
+        .unwrap();
+    let review_ms = began.elapsed().as_secs_f64() * 1000.;
+    let concurrent_review = !importer.is_finished();
     let mut timings = vec![];
     while !importer.is_finished() && timings.len() < 2000 {
         let t = Instant::now();
@@ -93,7 +100,8 @@ fn main() {
     println!(
         "{}",
         json!({"imported":result["count"],"loadMs":t.elapsed().as_millis(),"overlapped":overlapped,
-        "releaseMs":stop_ms,"samples":timings.len(),"snapshotP95Ms":p95,"guard":engine.settings.guardian})
+        "releaseMs":stop_ms,"reviewMs":review_ms,"reviewOverlapped":concurrent_review,
+        "samples":timings.len(),"snapshotP95Ms":p95,"guard":engine.settings.guardian})
     );
     assert_eq!(result["count"], 1200);
     assert!(!engine.settings.guardian);

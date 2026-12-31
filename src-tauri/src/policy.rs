@@ -2,7 +2,7 @@
 //! and no suspended process queue. A yielding worker is still runnable.
 use crate::model::{Budget, Mode, ProcessRow, QueuePolicy, Reading, Settings};
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 #[cfg(windows)]
 pub fn commit_status() -> (Option<u64>, Option<u64>) {
@@ -32,6 +32,9 @@ pub struct Forecast {
     pub available_mib: Option<u64>,
     pub seconds_to_reserve: Option<u64>,
     pub rate_mib_s: Option<f64>,
+    pub commit_rate_mib_s: Option<f64>,
+    pub commit_seconds_to_reserve: Option<u64>,
+    pub stability: &'static str,
 }
 
 fn median(mut values: Vec<f64>) -> f64 {
@@ -65,24 +68,55 @@ pub fn forecast(h: &VecDeque<Reading>, reserve: u64) -> Forecast {
     }
     let mut result = Forecast {
         samples: data.len(),
+        stability: "collecting",
         ..Default::default()
     };
     if data.len() < 6 || last.at - previous < 10_000 {
         return result;
     }
     let mut slopes = vec![];
+    let mut commit = vec![];
     for (i, a) in data.iter().enumerate() {
         for b in &data[i + 1..] {
             let dt = (a.at - b.at) as f64 / 1000.;
             if dt >= 4. {
-                slopes.push((a.available_mib as f64 - b.available_mib as f64) / dt)
+                slopes.push((a.available_mib as f64 - b.available_mib as f64) / dt);
+                if a.commit_limit_mib == last.commit_limit_mib
+                    && b.commit_limit_mib == last.commit_limit_mib
+                    && let (Some(x), Some(y)) = (a.commit_free_mib, b.commit_free_mib)
+                {
+                    commit.push((x as f64 - y as f64) / dt);
+                }
             }
         }
     }
     if slopes.is_empty() {
         return result;
     }
-    let rate = median(slopes);
+    let rate = median(slopes.clone());
+    let deviation = median(slopes.iter().map(|x| (x - rate).abs()).collect());
+    // This is trend consistency, not a probability or an OOM guarantee.
+    result.stability = if deviation > rate.abs().max(8.) * 0.8 {
+        "noisy"
+    } else if data.len() >= 10 && last.at - previous >= 18_000 {
+        "steady"
+    } else {
+        "short"
+    };
+    if commit.len() >= 10
+        && let (Some(free), Some(limit)) = (last.commit_free_mib, last.commit_limit_mib)
+    {
+        let slope = median(commit.clone());
+        let threshold = (limit / 16).clamp(768, 4096);
+        result.commit_rate_mib_s = Some(slope);
+        if slope < -8.
+            && free > threshold
+            && commit.iter().filter(|v| **v < -2.).count() * 4 >= commit.len() * 3
+        {
+            result.commit_seconds_to_reserve =
+                Some(((free - threshold) as f64 / -slope).ceil() as u64);
+        }
+    }
     result.rate_mib_s = Some(rate);
     let available = last.available_mib as f64;
     result.available_mib = Some(
@@ -90,7 +124,7 @@ pub fn forecast(h: &VecDeque<Reading>, reserve: u64) -> Forecast {
             .clamp(0., last.total_mib as f64)
             .round() as u64,
     );
-    if rate < -2.0 && available > reserve as f64 {
+    if result.stability != "noisy" && rate < -2.0 && available > reserve as f64 {
         result.seconds_to_reserve = Some(((available - reserve as f64) / -rate).ceil() as u64);
     }
     result
@@ -118,6 +152,11 @@ pub struct Directive {
     pub fault_rate: Option<u64>,
     pub stale_secs: u32,
     pub error: Option<String>,
+    pub role: &'static str,
+    pub preferred: bool,
+    pub waited_secs: u64,
+    pub cooldown_secs: u64,
+    pub guard_group: Option<u32>,
 }
 impl Directive {
     pub fn new(pid: u32, state: &'static str, reason: &'static str) -> Self {
@@ -131,6 +170,11 @@ impl Directive {
             fault_rate: None,
             stale_secs: 0,
             error: None,
+            role: "other",
+            preferred: false,
+            waited_secs: 0,
+            cooldown_secs: 0,
+            guard_group: None,
         }
     }
 }
@@ -144,6 +188,9 @@ pub struct Plan {
     pub forecast: Forecast,
     pub workers: usize,
     pub promoted: usize,
+    pub groups: usize,
+    pub effective_slots: usize,
+    pub commit_reserve_mib: u64,
     pub entries: Vec<Directive>,
 }
 
@@ -154,6 +201,79 @@ pub struct Controller {
     reason: &'static str,
     baselines: HashMap<(u32, u64), u64>,
     first_wait: HashMap<(u32, u64), u64>,
+    fair_start: Option<u64>,
+    last_pressure_tick: Option<u64>,
+}
+
+fn role(row: &ProcessRow) -> &'static str {
+    if row.agent.is_some() {
+        return "agent";
+    }
+    let name = crate::model::normalized_exe(&row.name);
+    if name.contains("mcp") {
+        return "mcp";
+    }
+    if matches!(
+        name.as_str(),
+        "powershell" | "pwsh" | "cmd" | "bash" | "zsh" | "windowsterminal" | "conhost" | "sh"
+    ) {
+        return "terminal";
+    }
+    if matches!(
+        name.as_str(),
+        "rust-analyzer"
+            | "clangd"
+            | "tsserver"
+            | "gopls"
+            | "pyright-langserver"
+            | "language_server_windows_x64"
+    ) {
+        return "indexer";
+    }
+    if matches!(
+        name.as_str(),
+        "ollama" | "llama-server" | "llama-cli" | "lm-studio" | "vllm"
+    ) {
+        return "inference";
+    }
+    if matches!(
+        name.as_str(),
+        "pytest" | "vitest" | "jest" | "ctest" | "nunit3-console"
+    ) {
+        return "test";
+    }
+    if row.worker
+        && matches!(
+            name.as_str(),
+            "python" | "python3" | "node" | "nodejs" | "bun"
+        )
+    {
+        return "tool";
+    }
+    if row.worker {
+        return "compiler";
+    }
+    if !row.ports.is_empty() {
+        return "service";
+    }
+    "other"
+}
+fn owner(row: &ProcessRow, by_pid: &HashMap<u32, &ProcessRow>) -> u32 {
+    let mut root = row.parent.unwrap_or(row.pid);
+    for _ in 0..32 {
+        let Some(parent) = by_pid.get(&root) else {
+            break;
+        };
+        if parent.agent.is_some() {
+            break;
+        }
+        let Some(above) = parent.parent else { break };
+        if above == root {
+            break;
+        }
+        root = above;
+    }
+    root
 }
 
 impl Controller {
@@ -169,6 +289,8 @@ impl Controller {
             (Pressure::Tight, "commit")
         } else if r.available_mib < reserve {
             (Pressure::Tight, "physical")
+        } else if fc.commit_seconds_to_reserve.is_some_and(|v| v <= 20) {
+            (Pressure::Approaching, "commitForecast")
         } else if fc.seconds_to_reserve.is_some_and(|v| v <= 20)
             && fc.rate_mib_s.is_some_and(|v| v < -8.)
         {
@@ -178,13 +300,15 @@ impl Controller {
         } else {
             (Pressure::Normal, "normal")
         };
+        let is_new = self.last_pressure_tick != Some(r.at);
+        self.last_pressure_tick = Some(r.at);
         if self.pressure != Pressure::Normal && level == Pressure::Normal {
             if r.available_mib < reserve + 256
                 || commit < low_commit + 256
                 || r.agent_mib > budget.memory_mib * 95 / 100
             {
                 self.clear_ticks = 0;
-            } else {
+            } else if is_new {
                 self.clear_ticks = self.clear_ticks.saturating_add(1)
             }
             if self.clear_ticks < 3 {
@@ -209,19 +333,34 @@ impl Controller {
             return Plan::default();
         };
         let b = settings.budget(mode);
+        let automatic = (r.total_mib
+            / match mode {
+                Mode::Game => 8,
+                Mode::Idle => 32,
+                _ => 16,
+            })
+        .clamp(512, 4096);
         let reserve = settings
             .reserve_mib
-            .max(512)
+            .max(automatic)
             .min((r.total_mib / 2).max(512));
         let fc = forecast(history, reserve);
         self.pressure(r, &fc, reserve, b);
         let pressured = self.pressure != Pressure::Normal;
-        let slots = usize::from(b.slots);
+        let configured = usize::from(b.slots);
+        let slots = match self.pressure {
+            Pressure::Critical => 1,
+            Pressure::Tight => configured.div_ceil(2),
+            Pressure::Approaching => configured.saturating_sub(1).max(1),
+            Pressure::Normal => configured,
+        };
+        let by_pid: HashMap<_, _> = rows.iter().map(|r| (r.pid, r)).collect();
         let mut workers: Vec<_> = rows
             .iter()
             .filter(|p| {
                 p.worker
                     && p.parent.is_some()
+                    && (!cfg!(windows) || p.control.is_some())
                     && !foreground.is_some_and(|f| f.eq_ignore_ascii_case(&p.name))
                     && (p.cpu >= 0.1
                         || p.memory_mib >= 64.
@@ -242,8 +381,42 @@ impl Controller {
             } else {
                 0
             };
-            (age < 120_000, size, p.started, p.pid)
+            (
+                age < 120_000,
+                if age >= 120_000 { u64::MAX - age } else { 0 },
+                size,
+                p.started,
+                p.pid,
+            )
         });
+        // One worker per conversation root before any root gets a second
+        // slot. Rotate the lead root in 30s epochs, keeping the chosen
+        // FIFO/fit order and age protection within each group.
+        let mut groups = BTreeMap::new();
+        for &p in &workers {
+            groups
+                .entry(owner(p, &by_pid))
+                .or_insert_with(VecDeque::new)
+                .push_back(p);
+        }
+        let group_count = groups.len();
+        if group_count > 1 && workers.len() > slots {
+            let since = *self.fair_start.get_or_insert(r.at);
+            let index = (r.at.saturating_sub(since) / 30_000) as usize % group_count;
+            let mut lanes: Vec<_> = groups.into_values().collect();
+            lanes.rotate_left(index);
+            workers.clear();
+            while !lanes.is_empty() {
+                for lane in &mut lanes {
+                    if let Some(p) = lane.pop_front() {
+                        workers.push(p)
+                    }
+                }
+                lanes.retain(|lane| !lane.is_empty());
+            }
+        } else {
+            self.fair_start = None;
+        }
         let ranking: HashMap<_, _> = workers
             .iter()
             .enumerate()
@@ -252,7 +425,7 @@ impl Controller {
         let total_cpu: f32 = workers.iter().map(|p| p.cpu).sum();
         let crowded = workers.len() > slots;
         let cpu_hot = total_cpu >= f32::from(b.cpu);
-        let entries = rows
+        let mut entries: Vec<Directive> = rows
             .iter()
             .map(|p| {
                 let Some(&rank) = ranking.get(&p.pid) else {
@@ -296,8 +469,11 @@ impl Controller {
                     "cpu"
                 };
                 let mut d = Directive::new(p.pid, "yield", reason);
-                d.priority = excess || cpu_hot || pressured || mode == Mode::Game;
-                d.memory_priority = pressured;
+                // Retain relative priority for the selected group under
+                // pressure. Game and CPU triggers still protect foreground work.
+                d.priority =
+                    excess || cpu_hot || mode == Mode::Game || self.pressure == Pressure::Critical;
+                d.memory_priority = pressured && (excess || self.pressure != Pressure::Approaching);
                 // Stable pre-pressure reference: do not recursively shrink an already
                 // reduced working set. Even under high pressure keep a hot-page floor.
                 if pressured && initial >= 256 {
@@ -307,14 +483,39 @@ impl Controller {
                         Pressure::Tight => 80,
                         _ => 90,
                     };
-                    let cap = (initial * percent / 100).max(192);
+                    let cap = (initial
+                        * (percent
+                            + if !excess && self.pressure == Pressure::Tight {
+                                5
+                            } else {
+                                0
+                            })
+                        / 100)
+                        .max(192);
                     if cap < initial && self.reason != "recovering" {
                         d.resident_mib = Some(cap)
                     }
                 }
+                if !d.priority && !d.memory_priority && d.resident_mib.is_none() {
+                    d.state = "normal";
+                    d.reason = "slot"
+                }
                 d
             })
             .collect();
+        for (d, row) in entries.iter_mut().zip(rows) {
+            d.role = role(row);
+            if let Some(&rank) = ranking.get(&d.pid) {
+                d.guard_group = Some(owner(row, &by_pid));
+                d.preferred = rank < slots;
+                d.waited_secs = waiting
+                    .get(&(row.pid, row.started))
+                    .map(|at| r.at.saturating_sub(*at) / 1000)
+                    .unwrap_or(0);
+            } else if row.worker && row.control.is_none() && cfg!(windows) {
+                d.reason = "unverified";
+            }
+        }
         self.baselines = current;
         self.first_wait = waiting;
         Plan {
@@ -324,6 +525,9 @@ impl Controller {
             forecast: fc,
             workers: workers.len(),
             promoted: slots.min(workers.len()),
+            groups: group_count,
+            effective_slots: slots,
+            commit_reserve_mib: (r.commit_limit_mib.unwrap_or_default() / 16).clamp(768, 4096),
             entries,
         }
     }
@@ -354,14 +558,103 @@ mod tests {
             started: u64::from(id),
             cpu: 2.,
             memory_mib: 512.,
+            private_mib: None,
             alerts: vec![],
             ports: vec![],
             control: Some(ExternalIdentity {
                 birth: id.to_string(),
                 limit: None,
                 resident_cap_mib: None,
+                system_resident_mib: None,
+                soft_recovery: None,
             }),
         }
+    }
+    #[test]
+    fn pressure_samples_are_unique_and_lanes_rotate_without_stopping_workers() {
+        let mut policy = Controller::default();
+        let mut cfg = Settings {
+            guardian: true,
+            ..Settings::default()
+        };
+        cfg.work.slots = 2;
+        let rows: Vec<_> = (1..=10)
+            .map(|i| {
+                let mut r = row(i);
+                r.parent = Some(if i <= 8 { 100 } else { 100 + i });
+                r
+            })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for i in [0, 15, 30] {
+            let plan = policy.plan(
+                &VecDeque::from([reading(i, 6000)]),
+                &rows,
+                &cfg,
+                Mode::Work,
+                None,
+            );
+            let chosen: std::collections::HashSet<_> = plan
+                .entries
+                .iter()
+                .filter(|e| e.preferred)
+                .filter_map(|e| e.guard_group)
+                .collect();
+            assert_eq!(chosen.len(), 2);
+            assert_eq!(plan.groups, 3);
+            seen.extend(chosen);
+        }
+        assert_eq!(seen.len(), 3);
+        let low = policy.plan(
+            &VecDeque::from([reading(32, 390)]),
+            &rows,
+            &cfg,
+            Mode::Work,
+            None,
+        );
+        assert_eq!(low.effective_slots, 1);
+        for _ in 0..5 {
+            policy.plan(
+                &VecDeque::from([reading(34, 5000)]),
+                &rows,
+                &cfg,
+                Mode::Work,
+                None,
+            );
+        }
+        assert_ne!(policy.pressure, Pressure::Normal);
+        for i in [35, 36] {
+            policy.plan(
+                &VecDeque::from([reading(i, 5000)]),
+                &rows,
+                &cfg,
+                Mode::Work,
+                None,
+            );
+        }
+        assert_eq!(policy.pressure, Pressure::Normal);
+    }
+    #[test]
+    fn forecasts_commit_separately_and_scales_reserve_by_mode() {
+        let mut policy = Controller::default();
+        let history = (0..12)
+            .map(|i| {
+                let mut r = reading(i, 9000);
+                r.commit_free_mib = Some(4400 - i * 200);
+                r
+            })
+            .collect();
+        let plan = policy.plan(&history, &[], &Settings::default(), Mode::Game, None);
+        assert_eq!(plan.reserve_mib, 2048);
+        assert_eq!(plan.forecast.stability, "steady");
+        assert_eq!(plan.forecast.commit_rate_mib_s, Some(-100.));
+        assert_eq!(plan.forecast.commit_seconds_to_reserve, Some(7));
+        assert_eq!(plan.reason, "commitForecast");
+        let noisy: VecDeque<_> = (0..12)
+            .map(|i| reading(i, if i % 2 == 0 { 8100 } else { 2000 }))
+            .collect();
+        let f = forecast(&noisy, 1024);
+        assert!(f.seconds_to_reserve.is_none());
     }
     #[test]
     fn prediction_robust_to_outlier_and_gap() {

@@ -569,6 +569,175 @@ progress::-moz-progress-bar {
 .audit-summary .metric-label {
   gap: 0.89rem;
 }
+.project-book {
+  display: grid;
+  gap: 1.14rem;
+}
+.project-book > .section-head {
+  margin: 0;
+  flex-wrap: wrap;
+  gap: 0.9rem;
+}
+.project-metrics {
+  padding: 1.2rem 0.85rem;
+}
+.project-metrics .metric strong {
+  font-size: clamp(1.22rem, 2.7vw, 2.18rem);
+}
+.bill-key,
+.bill-toolbar,
+.bill-stats,
+.bill-types {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+.bill-key,
+.bill-toolbar {
+  justify-content: space-between;
+}
+.bill-key {
+  color: var(--muted);
+  line-height: 1.6;
+  font-size: 0.98rem;
+}
+.bill-toolbar .search {
+  width: min(20rem, 100%);
+}
+.bill-table {
+  min-width: 720px;
+}
+.bill-table th,
+.bill-table td {
+  padding: 0.95rem 1rem;
+}
+.bill-table th:first-child {
+  width: 32%;
+}
+.bill-table th:nth-child(2) {
+  width: 18%;
+}
+.bill-table th:nth-child(3) {
+  width: 18%;
+}
+.bill-table th:last-child {
+  width: 8rem;
+}
+.bill-table small,
+.bill-title b {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bill-title {
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  max-width: 100%;
+}
+.bill-title > span {
+  display: block;
+  min-width: 0;
+}
+.bill-title > svg {
+  flex-shrink: 0;
+  color: var(--blue);
+}
+.bill-table .bill-breakdown {
+  background: #f6f9ff;
+  white-space: normal;
+  line-height: 1.7;
+  padding-left: 2rem;
+}
+.bill-table .bill-breakdown small {
+  white-space: normal;
+}
+.bill-stats {
+  font-size: 0.96rem;
+  color: var(--muted);
+}
+.bill-stats b {
+  color: #122640;
+}
+.bill-types {
+  margin: 0.8rem 0;
+  gap: 0.45rem;
+}
+.bill-types span {
+  padding: 0.2rem 0.6rem;
+  background: #e6efff;
+  color: #1d4381;
+  border-radius: 0.4rem;
+  font-size: 0.92rem;
+}
+.project-context span {
+  overflow-wrap: anywhere;
+}
+.usage-row {
+  margin-bottom: 0.5rem;
+}
+@media (max-width: 900px) {
+  .audit-note {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .audit-note .push,
+  .project-book .section-head .push {
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+  .project-metrics {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    row-gap: 0.75rem;
+  }
+}
+.recovery-intro {
+  margin: 1rem 0;
+  line-height: 1.7;
+}
+.recovery-list {
+  display: grid;
+  gap: 0.8rem;
+  max-height: 48vh;
+  overflow-y: auto;
+}
+.recovery-card {
+  background: var(--soft);
+  border: 1px solid var(--edge);
+  border-radius: 0.65rem;
+  padding: 1rem;
+  min-width: 0;
+}
+.recovery-card .detail-list {
+  margin-block: 0.55rem;
+}
+.recovery-card dd {
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+.recovery-card .inline > svg {
+  color: #a35c07;
+}
+.recovery-ok {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.7rem;
+  color: #05694f;
+  background: #f1faf6;
+  padding: 1.25rem;
+  border-radius: 0.7rem;
+}
+.recovery-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.98rem;
+}
 .audit-tools {
   padding: 1.05rem 0 1.05rem 1.65rem;
   border-left: 1px solid var(--thin);
@@ -831,6 +1000,25 @@ progress::-moz-progress-bar {
 .plan-stats .metric strong {
   font-size: 2.34rem;
   line-height: 1.28;
+}
+.plan-counters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem 1.4rem;
+  margin: 0.85rem 0.3rem 0;
+  font-size: 0.95rem;
+  color: var(--muted);
+}
+.plan-counters b {
+  color: #152640;
+  font-weight: 600;
+  margin-inline-start: 0.2rem;
+  font-variant-numeric: tabular-nums;
+}
+.schedule-table td:nth-child(2) small {
+  display: block;
+  margin-top: 0.2rem;
 }
 .guard-banner {
   display: flex;
@@ -1100,4 +1288,137 @@ progress::-moz-progress-bar {
   background: var(--soft);
   color: var(--muted);
   font-size: 0.96rem;
+}
+.coverage-search {
+  margin: 0.8rem 0;
+  width: min(100%, 25rem);
+}
+.coverage-list {
+  margin-top: 0.55rem;
+  max-height: 23rem;
+  overflow: auto;
+  border: 1px solid var(--edge);
+  border-radius: 0.6rem;
+}
+.coverage-list table {
+  min-width: 710px;
+}
+.coverage-list th,
+.coverage-list td {
+  padding: 0.6rem 0.75rem;
+  font-size: 0.96rem;
+}
+.coverage-list th:first-child {
+  width: 31%;
+}
+.coverage-list th:last-child {
+  width: 26%;
+}
+.coverage-list .inline {
+  gap: 0.5rem;
+}
+.updates .help {
+  margin: 0.65rem 0;
+}
+.render-option {
+  gap: 0.55rem;
+  margin-top: 0.45rem;
+  cursor: pointer;
+}
+.render-option input {
+  accent-color: var(--primary);
+  width: 1.15rem;
+  height: 1.15rem;
+}
+.render-trial canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: #192844;
+  border-radius: 0.65rem;
+  margin: 0.8rem 0;
+}
+.render-trial h3 {
+  margin: 1rem 0 0.5rem;
+}
+.render-trial .help,
+.frame-files .help {
+  display: block;
+  margin: 0.65rem 0;
+  line-height: 1.5;
+}
+.frame-files {
+  margin-top: 1rem;
+}
+.frame-inputs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: 0.85rem;
+  margin: 0.8rem 0;
+}
+.frame-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: 0.5rem;
+  background: var(--soft);
+  padding: 0.85rem;
+  border-radius: 0.65rem;
+  min-width: 0;
+}
+.frame-picker label {
+  position: relative;
+  cursor: pointer;
+  overflow: hidden;
+}
+.frame-picker > div {
+  grid-column: 1 / -1;
+}
+.frame-picker > .icon {
+  width: 2.65rem;
+  padding: 0;
+}
+.frame-picker label:focus-within {
+  outline: 2px solid #1575c4;
+  outline-offset: 3px;
+}
+.frame-picker input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.frame-picker small {
+  display: block;
+  overflow-wrap: anywhere;
+  margin-top: 0.45rem;
+}
+.frame-comparison {
+  max-width: 100%;
+  overflow: auto;
+}
+.frame-comparison table {
+  min-width: 31rem;
+  table-layout: auto;
+}
+.frame-comparison :is(th, td) {
+  padding: 0.56rem 0.72rem;
+  font-size: 0.98rem;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.frame-comparison :is(th, td):first-child {
+  text-align: left;
+}
+.frame-comparison tbody tr:first-child td {
+  color: #125e9b;
+  font-weight: 650;
+}
+.detail-list .system-cap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.2rem 0.8rem;
 }
